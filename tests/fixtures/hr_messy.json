@@ -1,0 +1,9 @@
+{
+  "values": [
+    {"time": 1780000000000, "data": 62},
+    {"time": 1780000060000, "data": "not a number"},
+    {"time": "garbage", "data": 70},
+    {"time": 1780000120000, "data": {"bpm": 71}},
+    {"time": 1780000180000, "data": 68}
+  ]
+}

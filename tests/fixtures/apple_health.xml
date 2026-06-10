@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<HealthData locale="en_US">
+ <ExportDate value="2026-06-08 09:00:00 -0400"/>
+ <Record type="HKQuantityTypeIdentifierHeartRate" sourceName="WHOOP" unit="count/min" startDate="2026-06-01 09:00:00 -0400" endDate="2026-06-01 09:00:00 -0400" value="62"/>
+ <Record type="HKQuantityTypeIdentifierHeartRate" sourceName="WHOOP" unit="count/min" startDate="2026-06-01 09:01:00 -0400" endDate="2026-06-01 09:01:00 -0400" value="64"/>
+ <Record type="HKQuantityTypeIdentifierHeartRateVariabilitySDNN" sourceName="WHOOP" unit="ms" startDate="2026-06-01 09:01:30 -0400" endDate="2026-06-01 09:01:30 -0400" value="85"/>
+ <Record type="HKQuantityTypeIdentifierHeartRateRecoveryOneMinute" sourceName="Ed&#8217;s Apple Watch" unit="count/min" startDate="2026-06-01 09:02:30 -0400" endDate="2026-06-01 09:02:30 -0400" value="33"/>
+ <Record type="HKQuantityTypeIdentifierHeartRate" sourceName="Ed&#8217;s Apple Watch" unit="count/min" startDate="2026-06-01 09:02:00 -0400" endDate="2026-06-01 09:02:00 -0400" value="95"/>
+ <Record type="HKQuantityTypeIdentifierHeartRate" sourceName="WHOOP" unit="count/min" startDate="2026-06-01 09:02:00 -0400" endDate="2026-06-01 09:02:00 -0400" value="66"/>
+ <Record type="HKQuantityTypeIdentifierStepCount" sourceName="Ed&#8217;s Apple Watch" unit="count" startDate="2026-06-01 09:00:00 -0400" endDate="2026-06-01 09:02:00 -0400" value="180"/>
+ <Record type="HKQuantityTypeIdentifierActiveEnergyBurned" sourceName="Ed&#8217;s Apple Watch" unit="kcal" startDate="2026-06-01 09:00:00 -0400" endDate="2026-06-01 09:01:00 -0400" value="3.5"/>
+ <Workout workoutActivityType="HKWorkoutActivityTypeRunning" sourceName="WHOOP" startDate="2026-06-01 07:00:00 -0400" endDate="2026-06-01 07:30:00 -0400" duration="30" durationUnit="min"/>
+</HealthData>

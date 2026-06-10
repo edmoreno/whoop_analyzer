@@ -68,13 +68,15 @@ function samplesFromJson(text, tz) {
   const out = [];
   for (const row of data) {
     try {
+      let ts = null, bpm = NaN;
       if (Array.isArray(row) && row.length >= 2) {
-        out.push([parseTs(row[0], tz), parseFloat(row[1])]);
+        ts = parseTs(row[0], tz); bpm = parseFloat(row[1]);
       } else if (row && typeof row === 'object') {
         const tk = pick(Object.keys(row), TIME_KEYS);
         const bk = pick(Object.keys(row), BPM_KEYS);
-        if (tk && bk) out.push([parseTs(row[tk], tz), parseFloat(row[bk])]);
+        if (tk && bk) { ts = parseTs(row[tk], tz); bpm = parseFloat(row[bk]); }
       }
+      if (ts !== null && Number.isFinite(ts) && Number.isFinite(bpm)) out.push([ts, bpm]);
     } catch { /* skip bad row */ }
   }
   return out;
@@ -92,6 +94,9 @@ function makeRecordScanner(source, onSample) {
     const m = tag.match(new RegExp(`${name}="([^"]*)"`));
     return m ? m[1] : '';
   };
+  // keyword includes the closing quote so HKQuantityTypeIdentifierHeartRate
+  // can never match HeartRateVariabilitySDNN / HeartRateRecoveryOneMinute
+  const HR_KEY = 'HKQuantityTypeIdentifierHeartRate"';
   const scan = (chunkText, final) => {
     let buf = carry + chunkText;
     const stop = final ? buf.length : buf.lastIndexOf('>') + 1;
@@ -99,7 +104,7 @@ function makeRecordScanner(source, onSample) {
     buf = buf.slice(0, stop);
     let from = 0;
     for (;;) {
-      const i = buf.indexOf('HKQuantityTypeIdentifierHeartRate', from);
+      const i = buf.indexOf(HR_KEY, from);
       if (i === -1) break;
       const lt = buf.lastIndexOf('<', i);
       const gt = buf.indexOf('>', i);
@@ -107,6 +112,7 @@ function makeRecordScanner(source, onSample) {
       if (lt === -1 || gt === -1) continue;
       const tag = buf.slice(lt, gt + 1);
       if (!tag.startsWith('<Record')) continue;
+      if (attr(tag, 'type') !== 'HKQuantityTypeIdentifierHeartRate') continue;
       const sd = attr(tag, 'startDate');
       const val = parseFloat(attr(tag, 'value'));
       if (!sd || Number.isNaN(val)) continue;

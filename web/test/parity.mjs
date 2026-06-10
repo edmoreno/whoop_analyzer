@@ -9,7 +9,8 @@ import { binMinutes, scoreMeetings, personTable, daySummary } from '../src/analy
 import { loadHeartRate, loadCalendar, parseCsv } from '../src/parsers.js';
 import { dayKey } from '../src/tz.js';
 
-const GOLDEN = process.env.GOLDEN_DIR || '/tmp/parity';
+const GOLDEN = process.env.GOLDEN_DIR || 'test/golden/default';
+const FIX = '../tests/fixtures';
 const TZ = 'UTC'; // matches the Python default for naive timestamps
 
 const fileOf = (path, name) => new File([readFileSync(path)], name);
@@ -19,6 +20,36 @@ const check = (what, ok, detail = '') => {
   if (!ok) { failures++; console.error(`FAIL  ${what}  ${detail}`); }
   else console.log(`ok    ${what}`);
 };
+
+// --- parser fixtures (mirrors tests/test_whoops.py) ---
+{
+  const apple = (src) => loadHeartRate(fileOf(`${FIX}/apple_health.xml`, 'export.xml'), TZ, src);
+  const { samples: whoopS } = await apple('whoop');
+  check('apple: exact type match excludes HRV/recovery records',
+    JSON.stringify(whoopS.map((s) => s[1]).sort((a, b) => a - b)) === '[62,64,66]',
+    JSON.stringify(whoopS.map((s) => s[1])));
+  const { samples: anyS } = await apple('any');
+  check('apple: any-source adds watch HR only',
+    JSON.stringify(anyS.map((s) => s[1]).sort((a, b) => a - b)) === '[62,64,66,95]');
+  const { samples: fb, notes } = await apple('garmin');
+  check('apple: missing source falls back with note', fb.length === 4 && notes.length > 0);
+
+  const { samples: messy } = await loadHeartRate(fileOf(`${FIX}/hr_messy.json`, 'hr.json'), TZ);
+  check('json: NaN/garbage rows skipped',
+    JSON.stringify(messy.map((s) => s[1])) === '[62,68]', JSON.stringify(messy));
+
+  const lo = Date.UTC(2026, 5, 1) / 1000, hi = Date.UTC(2026, 5, 15) / 1000;
+  const { meetings: ics } = await loadCalendar(
+    fileOf(`${FIX}/cal.ics`, 'cal.ics'), 'America/New_York', { me: 'ed@corp.com', lo, hi });
+  const standups = ics.filter((m) => m.title === 'standup');
+  check('ics: recurrence minus override minus cancel = 4 standups', standups.length === 4,
+    `got ${standups.length}`);
+  const wed = standups.find((m) => new Date(m.start * 1000).getUTCDay() === 3);
+  check('ics: wednesday standup moved to 14:00 NY (18:00 UTC)',
+    wed && new Date(wed.start * 1000).getUTCHours() === 18);
+  check('ics: declines/rooms/self excluded',
+    ics.every((m) => m.attendees.every((a) => !/room|declined|^ed$/.test(a))));
+}
 
 // --- run the JS pipeline on the demo inputs ---
 const { samples } = await loadHeartRate(fileOf('public/demo/hr.csv', 'hr.csv'), TZ);
