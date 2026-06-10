@@ -151,6 +151,28 @@ Want the shareable screenshot-style image without screenshotting?
 python3 whoops.py --hr ... --cal ... --redact --color | python3 render_png.py -o whoops.png
 ```
 
+## Web UI (React, just as private)
+
+Prefer not to live in a terminal? `web/` has a React version of the whole
+thing — drag in the same raw exports, get the meeting heat-map and the
+leaderboard as a proper UI, click a person to trace their meetings, toggle
+redaction, download the CSVs.
+
+```
+cd web
+npm install
+npm run dev        # or: npm run build && npx vite preview
+```
+
+Privacy properties are identical to the CLI: the app is static files, your
+exports are parsed **in the browser** (zips included — Apple Health exports
+are stream-scanned, so multi-GB files work), and nothing is ever uploaded.
+Build it once and it runs from `file://` or fully offline.
+
+The browser engine is a line-for-line port of `whoops.py`;
+`npm test` checks it reproduces the Python tool's numbers exactly on the
+demo dataset.
+
 ## How the scoring works
 
 * **dbpm** — mean HR during the meeting minus the local baseline: the mean

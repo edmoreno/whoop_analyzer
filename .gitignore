@@ -1,5 +1,5 @@
 # personal data — never commit real exports
-hr.csv
+/hr.csv
 *.ics
 export.zip
 export.xml
