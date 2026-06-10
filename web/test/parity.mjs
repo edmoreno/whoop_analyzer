@@ -5,11 +5,13 @@
 //   node test/parity.mjs
 
 import { readFileSync } from 'node:fs';
-import { binMinutes, scoreMeetings, personTable, daySummary } from '../src/analysis.js';
-import { loadHeartRate, loadCalendar, parseCsv } from '../src/parsers.js';
-import { dayKey } from '../src/tz.js';
+import {
+  binMinutes, binSteps, buildExcluded, scoreMeetings, personTable, daySummary,
+} from '../src/analysis.js';
+import { loadHeartRate, loadCalendar, loadContext, parseCsv } from '../src/parsers.js';
+import { dayKey, dateIso } from '../src/tz.js';
 
-const GOLDEN = process.env.GOLDEN_DIR || 'test/golden/default';
+const GOLDEN_ROOT = process.env.GOLDEN_DIR || 'test/golden';
 const FIX = '../tests/fixtures';
 const TZ = 'UTC'; // matches the Python default for naive timestamps
 
@@ -51,47 +53,97 @@ const check = (what, ok, detail = '') => {
     ics.every((m) => m.attendees.every((a) => !/room|declined|^ed$/.test(a))));
 }
 
-// --- run the JS pipeline on the demo inputs ---
+// --- run the JS pipeline on the demo inputs, per golden variant ---
+const near = (a, b, eps) => Math.abs(a - b) <= eps;
+const nearNullable = (jsVal, pyStr, eps) => {
+  if (pyStr === '' || pyStr === undefined) return jsVal === null;
+  return jsVal !== null && near(jsVal, parseFloat(pyStr), eps);
+};
+
 const { samples } = await loadHeartRate(fileOf('public/demo/hr.csv', 'hr.csv'), TZ);
 const minutes = binMinutes(samples);
 const lo = Math.min(...minutes.keys()) * 60;
 const hi = Math.max(...minutes.keys()) * 60 + 60;
 const { meetings } = await loadCalendar(
   fileOf('public/demo/calendar_events.json', 'calendar_events.json'), TZ, { lo, hi });
-const { scored } = scoreMeetings(minutes, meetings, 90, 0.5);
-const { rows: persons } = personTable(scored, 1.0);
 
-// --- compare against the Python CSVs ---
-const goldMeet = parseCsv(readFileSync(`${GOLDEN}/meeting_scores.csv`, 'utf-8'));
-const goldPers = parseCsv(readFileSync(`${GOLDEN}/person_scores.csv`, 'utf-8'));
+const ctx = { daily: new Map(), workouts: [], stepRecs: [] };
+for (const f of ['steps.csv', 'workouts.csv', 'daily.csv']) {
+  const got = await loadContext(fileOf(`public/demo/${f}`, f), TZ,
+    (sec) => dateIso(sec, TZ));
+  for (const [k, v] of got.daily) ctx.daily.set(k, v);
+  ctx.workouts.push(...got.workouts);
+  ctx.stepRecs.push(...got.stepRecs);
+}
+check('context: 7 days recovery, 3 workouts, steps present',
+  ctx.daily.size === 7 && ctx.workouts.length === 3 && ctx.stepRecs.length > 100,
+  `daily=${ctx.daily.size} workouts=${ctx.workouts.length} steps=${ctx.stepRecs.length}`);
 
-check('meeting count', scored.length === goldMeet.length,
-  `js=${scored.length} py=${goldMeet.length}`);
+function compareVariant(name, scored, persons) {
+  const goldMeet = parseCsv(readFileSync(`${GOLDEN_ROOT}/${name}/meeting_scores.csv`, 'utf-8'));
+  const goldPers = parseCsv(readFileSync(`${GOLDEN_ROOT}/${name}/person_scores.csv`, 'utf-8'));
+  check(`[${name}] meeting count`, scored.length === goldMeet.length,
+    `js=${scored.length} py=${goldMeet.length}`);
+  let meetOk = 0;
+  scored.forEach((s, i) => {
+    const g = goldMeet[i];
+    const ok = g && s.meeting.title === g.title
+      && near(s.dbpm, parseFloat(g.dbpm), 0.005 + 1e-9)
+      && near(s.z, parseFloat(g.z), 0.005 + 1e-9)
+      && near(s.elev * 100, parseFloat(g.elev_pct), 0.5 + 1e-9)
+      && near(s.base, parseFloat(g.baseline_bpm), 0.05 + 1e-9)
+      && near(s.active * 100, parseFloat(g.active_pct), 0.5 + 1e-9)
+      && (s.modeled ? '1' : '0') === g.modeled
+      && nearNullable(s.pre, g.pre_dbpm, 0.005 + 1e-9)
+      && nearNullable(s.linger, g.linger_min, 0.5 + 1e-9)
+      && (s.meeting.organizer || '') === g.organizer
+      && String(s.meeting.attendees.length) === g.size
+      && (s.meeting.b2b ? '1' : '0') === g.b2b;
+    if (ok) meetOk++;
+    else check(`[${name}] meeting[${i}] ${g ? g.title : '?'}`, false,
+      g ? `js dbpm=${s.dbpm.toFixed(3)}/act=${(s.active * 100).toFixed(0)}/pre=${s.pre} `
+        + `py=${g.dbpm}/${g.active_pct}/${g.pre_dbpm}` : 'missing');
+  });
+  check(`[${name}] all ${goldMeet.length} meeting rows match`, meetOk === goldMeet.length);
 
-const near = (a, b, eps) => Math.abs(a - b) <= eps;
-scored.forEach((s, i) => {
-  const g = goldMeet[i];
-  const ok = g && s.meeting.title === g.title
-    && near(s.dbpm, parseFloat(g.dbpm), 0.005 + 1e-9)
-    && near(s.z, parseFloat(g.z), 0.005 + 1e-9)
-    && near(s.elev * 100, parseFloat(g.elev_pct), 0.5 + 1e-9)
-    && near(s.base, parseFloat(g.baseline_bpm), 0.05 + 1e-9);
-  check(`meeting[${i}] ${g ? g.title : '?'}`, ok,
-    g ? `js dbpm=${s.dbpm.toFixed(3)} py=${g.dbpm}` : 'missing');
-});
+  check(`[${name}] person count`, persons.length === goldPers.length);
+  let persOk = 0;
+  persons.forEach((p, i) => {
+    const g = goldPers[i];
+    const ok = g && p.attendee === g.attendee
+      && p.n === parseInt(g.n_meetings, 10)
+      && near(p.naive, parseFloat(g.naive_dbpm), 0.005 + 1e-9)
+      && near(p.ridge, parseFloat(g.ridge_dbpm), 0.005 + 1e-9)
+      && nearNullable(Number.isFinite(p.ci) ? p.ci : null, g.ridge_ci, 0.005 + 1e-9)
+      && p.rel === g.reliability && p.label === g.label;
+    if (ok) persOk++;
+    else check(`[${name}] person[${i}] ${g ? g.attendee : '?'}`, false,
+      g ? `js ridge=${p.ridge.toFixed(3)}±${p.ci.toFixed(2)} '${p.label}' `
+        + `py=${g.ridge_dbpm}±${g.ridge_ci} '${g.label}'` : 'missing');
+  });
+  check(`[${name}] all ${goldPers.length} person rows match`, persOk === goldPers.length);
+}
 
-check('person count', persons.length === goldPers.length,
-  `js=${persons.length} py=${goldPers.length}`);
-persons.forEach((p, i) => {
-  const g = goldPers[i];
-  const ok = g && p.attendee === g.attendee
-    && p.n === parseInt(g.n_meetings, 10)
-    && near(p.naive, parseFloat(g.naive_dbpm), 0.005 + 1e-9)
-    && near(p.ridge, parseFloat(g.ridge_dbpm), 0.005 + 1e-9)
-    && p.rel === g.reliability && p.label === g.label;
-  check(`person[${i}] ${g ? g.attendee : '?'}`, ok,
-    g ? `js ridge=${p.ridge.toFixed(3)} py=${g.ridge_dbpm} label js='${p.label}' py='${g.label}'` : 'missing');
-});
+{ // plain: hr + cal only
+  const { scored } = scoreMeetings(minutes, meetings, 90, 0.5);
+  const { rows } = personTable(scored, 1.0);
+  compareVariant('plain', scored, rows);
+}
+const stepsMap = binSteps(ctx.stepRecs);
+const excluded = buildExcluded(stepsMap, ctx.workouts);
+{ // default: motion filter + context
+  const { scored } = scoreMeetings(minutes, meetings, 90, 0.5, excluded);
+  const { rows } = personTable(scored, 1.0);
+  compareVariant('default', scored, rows);
+  const walk = scored.find((s) => s.meeting.title === 'walk & talk 1:1');
+  check('walking meeting flagged + unmodeled', walk && walk.active > 0.9 && !walk.modeled);
+}
+{ // controls: + context covariates
+  const { scored } = scoreMeetings(minutes, meetings, 90, 0.5, excluded);
+  const { rows, warnings } = personTable(scored, 1.0, true);
+  compareVariant('controls', scored, rows);
+  check('controls small-n warning fires', warnings.length > 0);
+}
 
 // day summary sanity (counts + partial-wear flag)
 const days = daySummary(minutes, (m) => dayKey(m, TZ));

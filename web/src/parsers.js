@@ -3,7 +3,7 @@
 // browser — no file contents ever leave the page.
 
 import { unzipSync, Unzip, UnzipInflate } from 'fflate';
-import { parseTs, zonedEpoch } from './tz.js';
+import { parseTs, zonedEpoch, localHour } from './tz.js';
 
 const TIME_KEYS = ['timestamp', 'time', 'datetime', 'date', 'ts', 'start',
   'timestamp_gmt', 'time_utc', 'datetime_utc'];
@@ -84,7 +84,17 @@ function samplesFromJson(text, tz) {
 
 // ---- Apple Health (streaming, handles multi-GB exports) --------------------
 
-function makeRecordScanner(source, onSample) {
+const APPLE_DT = /^(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2}) ([+-])(\d{2})(\d{2})$/;
+
+function appleEpoch(s) {
+  const m = (s || '').match(APPLE_DT);
+  if (!m) return null;
+  const [, y, mo, d, h, mi, sec, sign, oh, om] = m;
+  return Date.UTC(+y, +mo - 1, +d, +h, +mi, +sec) / 1000
+    - (sign === '-' ? -1 : 1) * (+oh * 3600 + +om * 60);
+}
+
+function makeRecordScanner(source, onSample, onStep, onWorkout) {
   const want = (source || 'whoop').toLowerCase();
   const decoder = new TextDecoder();
   let carry = '';
@@ -94,36 +104,54 @@ function makeRecordScanner(source, onSample) {
     const m = tag.match(new RegExp(`${name}="([^"]*)"`));
     return m ? m[1] : '';
   };
-  // keyword includes the closing quote so HKQuantityTypeIdentifierHeartRate
+  // keywords include the closing quote so HKQuantityTypeIdentifierHeartRate
   // can never match HeartRateVariabilitySDNN / HeartRateRecoveryOneMinute
-  const HR_KEY = 'HKQuantityTypeIdentifierHeartRate"';
+  const KEYS = [
+    'HKQuantityTypeIdentifierHeartRate"',
+    'HKQuantityTypeIdentifierStepCount"',
+    '<Workout ',
+  ];
+  const handle = (tag, key) => {
+    if (key === 2) {
+      const s = appleEpoch(attr(tag, 'startDate'));
+      const e = appleEpoch(attr(tag, 'endDate'));
+      if (s !== null && e !== null && onWorkout) {
+        const label = (attr(tag, 'workoutActivityType') || 'workout')
+          .replace('HKWorkoutActivityType', '').toLowerCase();
+        onWorkout([s, e, label]);
+      }
+      return;
+    }
+    if (!tag.startsWith('<Record')) return;
+    const type = attr(tag, 'type');
+    const epoch = appleEpoch(attr(tag, 'startDate'));
+    const val = parseFloat(attr(tag, 'value'));
+    if (epoch === null || Number.isNaN(val)) return;
+    if (key === 0 && type === 'HKQuantityTypeIdentifierHeartRate') {
+      const src = attr(tag, 'sourceName').toLowerCase();
+      if (want === 'any' || src.includes(want)) { onSample([epoch, val]); matched++; }
+      else { others.push([epoch, val]); otherCount++; }
+    } else if (key === 1 && type === 'HKQuantityTypeIdentifierStepCount') {
+      const end = appleEpoch(attr(tag, 'endDate'));
+      if (end !== null && onStep) onStep([epoch, end, val]);
+    }
+  };
   const scan = (chunkText, final) => {
     let buf = carry + chunkText;
     const stop = final ? buf.length : buf.lastIndexOf('>') + 1;
     carry = buf.slice(stop);
     buf = buf.slice(0, stop);
-    let from = 0;
-    for (;;) {
-      const i = buf.indexOf(HR_KEY, from);
-      if (i === -1) break;
-      const lt = buf.lastIndexOf('<', i);
-      const gt = buf.indexOf('>', i);
-      from = gt === -1 ? buf.length : gt + 1;
-      if (lt === -1 || gt === -1) continue;
-      const tag = buf.slice(lt, gt + 1);
-      if (!tag.startsWith('<Record')) continue;
-      if (attr(tag, 'type') !== 'HKQuantityTypeIdentifierHeartRate') continue;
-      const sd = attr(tag, 'startDate');
-      const val = parseFloat(attr(tag, 'value'));
-      if (!sd || Number.isNaN(val)) continue;
-      const m = sd.match(/^(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2}) ([+-])(\d{2})(\d{2})$/);
-      if (!m) continue;
-      const [, y, mo, d, h, mi, s, sign, oh, om] = m;
-      const epoch = Date.UTC(+y, +mo - 1, +d, +h, +mi, +s) / 1000
-        - (sign === '-' ? -1 : 1) * (+oh * 3600 + +om * 60);
-      const src = attr(tag, 'sourceName').toLowerCase();
-      if (want === 'any' || src.includes(want)) { onSample([epoch, val]); matched++; }
-      else { others.push([epoch, val]); otherCount++; }
+    for (let key = 0; key < KEYS.length; key++) {
+      let from = 0;
+      for (;;) {
+        const i = buf.indexOf(KEYS[key], from);
+        if (i === -1) break;
+        const lt = key === 2 ? i : buf.lastIndexOf('<', i);
+        const gt = buf.indexOf('>', i);
+        from = gt === -1 ? buf.length : gt + 1;
+        if (lt === -1 || gt === -1) continue;
+        handle(buf.slice(lt, gt + 1), key);
+      }
     }
   };
   return {
@@ -167,16 +195,19 @@ function streamZipEntry(file, wantName, onChunk, onProgress) {
 // ---- heart-rate entry point -------------------------------------------------
 
 /**
- * file: File/Blob with .name; returns {samples, notes:[..]}.
+ * file: File/Blob with .name; returns {samples, stepRecs, workouts, notes}.
  * onProgress(0..1) fires while scanning large zips.
  */
 export async function loadHeartRate(file, tz, source = 'whoop', onProgress) {
   const name = file.name.toLowerCase();
   const notes = [];
   let samples = [];
+  const stepRecs = [];
+  const workouts = [];
+  const scanner = makeRecordScanner(source, (s) => samples.push(s),
+    (s) => stepRecs.push(s), (w) => workouts.push(w));
 
   if (name.endsWith('.zip')) {
-    const scanner = makeRecordScanner(source, (s) => samples.push(s));
     const hadXml = await streamZipEntry(
       file, 'export.xml', (chunk, final) => scanner.push(chunk, final), onProgress);
     if (hadXml) {
@@ -189,23 +220,28 @@ export async function loadHeartRate(file, tz, source = 'whoop', onProgress) {
     } else {
       // not Apple Health: scan zip members for HR csv/json (e.g. account exports)
       const entries = unzipSync(new Uint8Array(await file.arrayBuffer()));
-      for (const [n, bytes] of Object.entries(entries)) {
+      const memberNames = Object.keys(entries);
+      for (const n of memberNames) {
         const base = n.split('/').pop();
         if (!base || base.startsWith('.')) continue;
         let got = [];
-        if (n.toLowerCase().endsWith('.csv')) got = samplesFromCsv(strFrom(bytes), tz);
-        else if (n.toLowerCase().endsWith('.json')) got = samplesFromJson(strFrom(bytes), tz);
+        if (n.toLowerCase().endsWith('.csv')) got = samplesFromCsv(strFrom(entries[n]), tz);
+        else if (n.toLowerCase().endsWith('.json')) got = samplesFromJson(strFrom(entries[n]), tz);
         if (got.length) { samples.push(...got); notes.push(`${base} (${got.length.toLocaleString()} samples)`); }
       }
       if (!samples.length) {
+        const summary = memberNames.some((n) => n.includes('physiological_cycles'));
         throw new Error(
-          'No continuous heart rate found in this zip. WHOOP’s official summary ' +
-          'export doesn’t include the per-minute stream — use the Apple Health ' +
-          'export (export.zip) or whoop_fetch.py instead.');
+          'No continuous heart rate found in this zip. '
+          + (summary
+            ? 'This looks like WHOOP’s summary export — drop it on the CONTEXT card '
+              + 'instead (recovery, workouts, sleep). '
+            : '')
+          + 'Per-minute HR comes from the Apple Health export (export.zip) '
+          + 'or whoop_fetch.py.');
       }
     }
   } else if (name.endsWith('.xml')) {
-    const scanner = makeRecordScanner(source, (s) => samples.push(s));
     scanner.push(new Uint8Array(await file.arrayBuffer()), true);
     const { others } = scanner.done();
     if (!samples.length && others.length) {
@@ -219,10 +255,111 @@ export async function loadHeartRate(file, tz, source = 'whoop', onProgress) {
   }
 
   if (!samples.length) throw new Error(`no heart-rate samples found in ${file.name}`);
-  return { samples, notes };
+  return { samples, stepRecs, workouts, notes };
 }
 
 const strFrom = (bytes) => new TextDecoder().decode(bytes);
+
+// ---- context streams: steps / workouts / daily recovery ----------------------
+
+const pickContains = (keys, needles) => {
+  for (const k of keys) {
+    const low = k.trim().toLowerCase();
+    if (needles.some((n) => low.includes(n))) return k;
+  }
+  return null;
+};
+
+function stepRecsFromCsv(text, tz) {
+  const recs = parseCsv(text);
+  if (!recs.length) return [];
+  const keys = Object.keys(recs[0]);
+  const tk = pick(keys, TIME_KEYS);
+  const sk = pick(keys, ['steps', 'steps_per_min', 'step_count', 'count', 'value']);
+  if (!tk || !sk) throw new Error('could not find time/steps columns in steps CSV');
+  const out = [];
+  for (const r of recs) {
+    try {
+      const t = parseTs(r[tk], tz);
+      const v = parseFloat(r[sk]);
+      if (Number.isFinite(t) && Number.isFinite(v)) out.push([t, t + 60, v]);
+    } catch { /* skip */ }
+  }
+  return out;
+}
+
+function workoutsFromRows(rows, tz, sk, ek, lk) {
+  const out = [];
+  for (const r of rows) {
+    try {
+      const s = parseTs(r[sk], tz), e = parseTs(r[ek], tz);
+      if (Number.isFinite(s) && Number.isFinite(e) && e > s) {
+        out.push([s, e, ((lk && r[lk]) || 'workout').trim().toLowerCase()]);
+      }
+    } catch { /* skip */ }
+  }
+  return out;
+}
+
+function dailyFromRows(rows, tz, dk, rk, hk, rhrk, dateIso) {
+  const daily = new Map();
+  for (const r of rows) {
+    let d;
+    try { d = dateIso(parseTs(r[dk], tz)); } catch { continue; }
+    const rec = {};
+    for (const [key, col] of [['recovery', rk], ['hrv', hk], ['rhr', rhrk]]) {
+      if (col && r[col] !== undefined && r[col] !== '') {
+        const v = parseFloat(r[col]);
+        if (Number.isFinite(v)) rec[key] = v;
+      }
+    }
+    if (Object.keys(rec).length) daily.set(d, rec);
+  }
+  return daily;
+}
+
+/**
+ * WHOOP summary export zip, or canonical daily.csv / workouts.csv / steps.csv.
+ * dateIso(epochSec) -> "YYYY-MM-DD" in the working zone.
+ * -> {daily: Map, workouts: [...], stepRecs: [...]}
+ */
+export async function loadContext(file, tz, dateIso) {
+  const ctx = { daily: new Map(), workouts: [], stepRecs: [] };
+  const name = file.name.toLowerCase();
+  const consume = (base, text) => {
+    const rows = parseCsv(text);
+    if (!rows.length) return;
+    const cols = Object.keys(rows[0]);
+    if (pickContains(cols, ['recovery', 'hrv', 'resting'])) {
+      const daily = dailyFromRows(
+        rows, tz,
+        pickContains(cols, ['cycle start', 'date', 'day', 'start']),
+        pickContains(cols, ['recovery']),
+        pickContains(cols, ['heart rate variability', 'hrv', 'variability']),
+        pickContains(cols, ['resting heart rate', 'rhr', 'resting']), dateIso);
+      for (const [k, v] of daily) ctx.daily.set(k, v);
+    } else if (pickContains(cols, ['steps'])) {
+      ctx.stepRecs.push(...stepRecsFromCsv(text, tz));
+    } else if (pickContains(cols, ['start']) && pickContains(cols, ['end'])) {
+      ctx.workouts.push(...workoutsFromRows(
+        rows, tz, pickContains(cols, ['start']), pickContains(cols, ['end']),
+        pickContains(cols, ['activity', 'sport', 'type', 'label'])));
+    }
+  };
+  if (name.endsWith('.zip')) {
+    const entries = unzipSync(new Uint8Array(await file.arrayBuffer()));
+    for (const [n, bytes] of Object.entries(entries)) {
+      const base = n.split('/').pop().toLowerCase();
+      if (base.endsWith('.csv') && !base.startsWith('.')) consume(base, strFrom(bytes));
+    }
+  } else {
+    consume(name, await file.text());
+  }
+  if (!ctx.daily.size && !ctx.workouts.length && !ctx.stepRecs.length) {
+    throw new Error(`no recovery/workout/steps data recognized in ${file.name}`);
+  }
+  return ctx;
+}
 
 // ---- calendars ---------------------------------------------------------------
 
@@ -362,6 +499,7 @@ function calFromIcsText(text, tz, lo, hi) {
       if (params.PARTSTAT === 'DECLINED') continue;
       const cn = params.CN || '';
       const who = cn && cn !== value ? `${cn} <${value}>` : value;
+      if (name === 'ORGANIZER' && who) ev.organizer = who;
       if (who && !ev.attendees.includes(who)) ev.attendees.push(who);
     }
   }
@@ -376,10 +514,14 @@ function calFromIcsText(text, tz, lo, hi) {
     const title = e.summary || '(untitled)';
     if (e.rrule && e.recurid === undefined) {
       for (const [s, en] of expandRrule(e.rrule, e.startDt, end - e.start, lo, hi, e.exdates)) {
-        if (!suppress.has(`${e.uid}|${s}`)) out.push({ title, start: s, end: en, raw: e.attendees });
+        if (!suppress.has(`${e.uid}|${s}`)) {
+          out.push({ title, start: s, end: en, raw: e.attendees,
+            organizer: e.organizer || null, recurring: true });
+        }
       }
     } else {
-      out.push({ title, start: e.start, end, raw: e.attendees });
+      out.push({ title, start: e.start, end, raw: e.attendees,
+        organizer: e.organizer || null, recurring: e.recurid !== undefined });
     }
   }
   return out;
@@ -397,9 +539,12 @@ function calFromJson(text, tz) {
     if (!start || !end) continue;
     const att = (ev.attendees || []).map((a) =>
       a && typeof a === 'object' ? (a.email || a.name) : a).filter(Boolean);
+    let org = ev.organizer;
+    if (org && typeof org === 'object') org = org.email || org.name;
     out.push({
       title: ev.title || ev.summary || ev.name || '(untitled)',
       start: parseTs(start, tz), end: parseTs(end, tz), raw: att,
+      organizer: org || null, recurring: Boolean(ev.recurring),
     });
   }
   return out;
@@ -421,6 +566,7 @@ function calFromCsv(text, tz) {
         title: (tk && r[tk]) || '(untitled)',
         start: parseTs(r[sk], tz), end: parseTs(r[ek], tz),
         raw: (ak && r[ak] ? r[ak].split(/[;,]/) : []).map((s) => s.trim()).filter(Boolean),
+        organizer: null, recurring: false,
       });
     } catch { /* skip bad row */ }
   }
@@ -491,8 +637,21 @@ export async function loadCalendar(file, tz, { me = '', aliases = {}, lo = -Infi
     const key = `${Math.round(ev.start)}|${Math.round(ev.end)}|${ev.title}`;
     if (seen.has(key)) continue;
     seen.add(key);
-    meetings.push({ title: ev.title, start: ev.start, end: ev.end, attendees: labels });
+    let organizer = null;
+    if (ev.organizer && !(meLow && String(ev.organizer).toLowerCase().includes(meLow))) {
+      organizer = normAttendee(ev.organizer, aliases);
+    }
+    meetings.push({
+      title: ev.title, start: ev.start, end: ev.end, attendees: labels,
+      organizer, recurring: Boolean(ev.recurring),
+      hour: localHour(ev.start, tz), b2b: false,
+    });
   }
   meetings.sort((a, b) => a.start - b.start);
+  let prevEnd = null;
+  for (const m of meetings) {
+    m.b2b = prevEnd !== null && (m.start - prevEnd) < 10 * 60;
+    prevEnd = prevEnd === null ? m.end : Math.max(prevEnd, m.end);
+  }
   return { meetings, notes };
 }

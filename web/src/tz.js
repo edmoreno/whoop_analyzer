@@ -74,6 +74,18 @@ export function fmtLocal(epochSec, timeZone) {
   return `${p.year}-${p.month}-${p.day} ${p.hour}:${p.minute}`;
 }
 
+/** epoch seconds -> fractional local hour (9.5 = 09:30). */
+export function localHour(epochSec, timeZone) {
+  const p = parts(epochSec * 1000, timeZone);
+  return +p.hour + +p.minute / 60;
+}
+
+/** epoch seconds -> "YYYY-MM-DD" in zone. */
+export function dateIso(epochSec, timeZone) {
+  const p = parts(epochSec * 1000, timeZone);
+  return `${p.year}-${p.month}-${p.day}`;
+}
+
 export function browserZone() {
   try { return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'; }
   catch { return 'UTC'; }

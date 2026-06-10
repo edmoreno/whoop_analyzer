@@ -14,8 +14,12 @@ import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
+CTX = ["--steps", "demo/steps.csv", "--workouts", "demo/workouts.csv",
+       "--context", "demo/daily.csv"]
 VARIANTS = {
-    "default": [],
+    "plain": [],                       # hr + cal only
+    "default": CTX,                    # with motion filter + context
+    "controls": CTX + ["--controls"],  # + context covariates in the ridge
 }
 
 

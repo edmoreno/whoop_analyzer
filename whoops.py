@@ -123,9 +123,10 @@ def _pick(keys, candidates):
     return None
 
 
-def load_hr(path, tz, source="whoop"):
+def load_streams(path, tz, source="whoop"):
+    """-> {"minutes", "steps", "workouts", "notes"} from one HR file."""
     ext = os.path.splitext(path)[1].lower()
-    notes = []
+    notes, step_recs, workouts = [], [], []
     if ext == ".csv":
         with open(path, newline="") as f:
             samples = _samples_csv(f, tz)
@@ -136,13 +137,11 @@ def load_hr(path, tz, source="whoop"):
             samples = _samples_json(f, tz)
     elif ext == ".xml":
         with open(path, encoding="utf-8") as f:
-            samples, notes = _samples_apple(f, source)
+            samples, step_recs, workouts, notes = _samples_apple(f, source)
     elif ext == ".zip":
-        samples, notes = _samples_zip(path, tz, source)
+        samples, step_recs, workouts, notes = _samples_zip(path, tz, source)
     else:
         raise SystemExit(f"unsupported HR file type: {path}")
-    for n in notes:
-        print(dim(f"[hr] {n}"), file=sys.stderr)
     if not samples:
         raise SystemExit(f"no heart-rate samples found in {path}")
 
@@ -151,7 +150,159 @@ def load_hr(path, tz, source="whoop"):
     for sec, bpm in samples:
         if 25 <= bpm <= 230:
             by_min.setdefault(int(sec // 60), []).append(bpm)
-    return {m: sum(v) / len(v) for m, v in by_min.items()}
+    return {"minutes": {m: sum(v) / len(v) for m, v in by_min.items()},
+            "steps": bin_steps(step_recs), "workouts": workouts, "notes": notes}
+
+
+def load_hr(path, tz, source="whoop"):
+    return load_streams(path, tz, source)["minutes"]
+
+
+def bin_steps(recs):
+    """[(startSec, endSec, count)] -> {minute: steps_per_min} (max over
+    overlapping records, so duplicated phone+watch sources don't double)."""
+    steps = {}
+    for s, e, v in recs:
+        span = max(1, round((e - s) / 60))
+        rate = v / span
+        m0 = int(s // 60)
+        for k in range(span):
+            m = m0 + k
+            if steps.get(m, 0) < rate:
+                steps[m] = rate
+    return steps
+
+
+def build_excluded(steps, workouts, step_threshold=30):
+    """Minutes that don't count toward meeting stress: walking or working out."""
+    excluded = {m for m, v in steps.items() if v > step_threshold}
+    for s, e, _label in workouts:
+        excluded.update(range(int(s // 60), int(math.ceil(e / 60))))
+    return excluded
+
+
+# ---------------------------------------------------------------------------
+# optional context streams: steps.csv / workouts.csv / daily.csv / WHOOP
+# summary export zip
+# ---------------------------------------------------------------------------
+
+def _pick_contains(keys, needles):
+    for k in keys:
+        low = k.strip().lower()
+        if any(n in low for n in needles):
+            return k
+    return None
+
+
+def load_steps_csv(path, tz):
+    with open(path, newline="") as f:
+        rdr = csv.DictReader(f)
+        cols = rdr.fieldnames or []
+        tk = _pick(cols, TIME_KEYS)
+        sk = _pick(cols, ("steps", "steps_per_min", "step_count", "count",
+                          "value"))
+        if not tk or not sk:
+            raise SystemExit(f"could not find time/steps columns in {path}")
+        recs = []
+        for row in rdr:
+            try:
+                t = parse_ts(row[tk], tz).timestamp()
+                recs.append((t, t + 60, float(row[sk])))
+            except (ValueError, TypeError):
+                continue
+    return bin_steps(recs)
+
+
+def _workouts_rows(rows, tz, sk, ek, lk):
+    out = []
+    for row in rows:
+        try:
+            s = parse_ts(row[sk], tz).timestamp()
+            e = parse_ts(row[ek], tz).timestamp()
+        except (ValueError, TypeError):
+            continue
+        if e > s:
+            out.append((s, e, (row.get(lk) or "workout").strip().lower()
+                        if lk else "workout"))
+    return out
+
+
+def load_workouts_csv(path, tz):
+    with open(path, newline="") as f:
+        rdr = csv.DictReader(f)
+        cols = rdr.fieldnames or []
+        sk = _pick_contains(cols, ("start",))
+        ek = _pick_contains(cols, ("end",))
+        lk = _pick_contains(cols, ("activity", "type", "label", "sport"))
+        if not sk or not ek:
+            raise SystemExit(f"could not find start/end columns in {path}")
+        return _workouts_rows(list(rdr), tz, sk, ek, lk)
+
+
+def _daily_rows(rows, tz, dk, rk, hk, rhrk):
+    daily = {}
+    for row in rows:
+        try:
+            d = parse_ts(row[dk], tz).astimezone(tz).date().isoformat()
+        except (ValueError, TypeError):
+            continue
+        rec = {}
+        for key, col in (("recovery", rk), ("hrv", hk), ("rhr", rhrk)):
+            if col and row.get(col) not in (None, ""):
+                try:
+                    rec[key] = float(row[col])
+                except ValueError:
+                    pass
+        if rec:
+            daily[d] = rec
+    return daily
+
+
+def load_context(path, tz):
+    """WHOOP summary export zip, or a canonical daily.csv / workouts.csv.
+    -> {"daily": {iso_date: {recovery, hrv, rhr}}, "workouts": [...]}"""
+    ctx = {"daily": {}, "workouts": []}
+    ext = os.path.splitext(path)[1].lower()
+    if ext == ".zip":
+        zf = zipfile.ZipFile(path)
+        for n in zf.namelist():
+            base = os.path.basename(n).lower()
+            if not base.endswith(".csv"):
+                continue
+            with io.TextIOWrapper(zf.open(n), encoding="utf-8",
+                                  errors="replace") as f:
+                rows = list(csv.DictReader(f))
+            if not rows:
+                continue
+            cols = list(rows[0].keys())
+            if "physiological_cycles" in base or "cycles" in base:
+                ctx["daily"].update(_daily_rows(
+                    rows, tz,
+                    _pick_contains(cols, ("cycle start", "start")),
+                    _pick_contains(cols, ("recovery score", "recovery")),
+                    _pick_contains(cols, ("heart rate variability", "hrv")),
+                    _pick_contains(cols, ("resting heart rate", "rhr"))))
+            elif "workout" in base:
+                ctx["workouts"] += _workouts_rows(
+                    rows, tz,
+                    _pick_contains(cols, ("start",)),
+                    _pick_contains(cols, ("end",)),
+                    _pick_contains(cols, ("activity", "sport", "type")))
+    else:
+        with open(path, newline="") as f:
+            rows = list(csv.DictReader(f))
+        cols = list(rows[0].keys()) if rows else []
+        if _pick_contains(cols, ("recovery", "hrv", "resting")):
+            ctx["daily"] = _daily_rows(
+                rows, tz, _pick_contains(cols, ("date", "day", "start")),
+                _pick_contains(cols, ("recovery",)),
+                _pick_contains(cols, ("hrv", "variability")),
+                _pick_contains(cols, ("rhr", "resting")))
+        elif _pick_contains(cols, ("start",)) and _pick_contains(cols, ("end",)):
+            ctx["workouts"] = load_workouts_csv(path, tz)
+        else:
+            raise SystemExit(f"unrecognized context file: {path}")
+    return ctx
 
 
 def _samples_csv(f, tz):
@@ -192,30 +343,55 @@ def _samples_json(f, tz):
     return out
 
 
+def _apple_dt(el, attr):
+    try:
+        return datetime.strptime(el.get(attr), "%Y-%m-%d %H:%M:%S %z").timestamp()
+    except (ValueError, TypeError):
+        return None
+
+
 def _samples_apple(fh, source):
-    """Apple Health export.xml -> samples from the requested source."""
+    """Apple Health export.xml -> (hr samples, step records, workouts, notes).
+    HR is filtered to the requested source; steps/workouts use any source."""
     from xml.etree.ElementTree import iterparse
     want = (source or "whoop").lower()
-    match, other = [], []
+    match, other, steps, workouts = [], [], [], []
     for _, el in iterparse(fh, events=("end",)):
         if el.tag == "Record":
-            if el.get("type") == "HKQuantityTypeIdentifierHeartRate":
+            rtype = el.get("type")
+            if rtype == "HKQuantityTypeIdentifierHeartRate":
+                t = _apple_dt(el, "startDate")
                 try:
-                    t = datetime.strptime(el.get("startDate"),
-                                          "%Y-%m-%d %H:%M:%S %z")
-                    rec = (t.timestamp(), float(el.get("value")))
+                    v = float(el.get("value"))
                 except (ValueError, TypeError):
-                    el.clear()
-                    continue
-                src = (el.get("sourceName") or "").lower()
-                (match if want == "any" or want in src else other).append(rec)
+                    v = None
+                if t is not None and v is not None:
+                    src = (el.get("sourceName") or "").lower()
+                    rec = (t, v)
+                    (match if want == "any" or want in src else other).append(rec)
+            elif rtype == "HKQuantityTypeIdentifierStepCount":
+                s, e = _apple_dt(el, "startDate"), _apple_dt(el, "endDate")
+                try:
+                    v = float(el.get("value"))
+                except (ValueError, TypeError):
+                    v = None
+                if s is not None and e is not None and v is not None:
+                    steps.append((s, e, v))
+            el.clear()
+        elif el.tag == "Workout":
+            s, e = _apple_dt(el, "startDate"), _apple_dt(el, "endDate")
+            if s is not None and e is not None:
+                label = (el.get("workoutActivityType") or "workout")
+                label = label.replace("HKWorkoutActivityType", "").lower()
+                workouts.append((s, e, label))
             el.clear()
     if match:
-        return match, []
+        return match, steps, workouts, []
     if other:
-        return other, [f"no '{want}' heart-rate records in Apple Health "
-                       f"export — using all sources ({len(other):,} samples)"]
-    return [], []
+        return other, steps, workouts, [
+            f"no '{want}' heart-rate records in Apple Health "
+            f"export — using all sources ({len(other):,} samples)"]
+    return [], steps, workouts, []
 
 
 def _samples_zip(path, tz, source):
@@ -225,8 +401,9 @@ def _samples_zip(path, tz, source):
     xml = next((n for n in names if n.endswith("export.xml")), None)
     if xml:
         with io.TextIOWrapper(zf.open(xml), encoding="utf-8") as f:
-            samples, notes = _samples_apple(f, source)
-        return samples, [f"apple health: {os.path.basename(xml)}"] + notes
+            samples, steps, workouts, notes = _samples_apple(f, source)
+        return (samples, steps, workouts,
+                [f"apple health: {os.path.basename(xml)}"] + notes)
 
     samples, used = [], []
     for n in names:
@@ -248,16 +425,19 @@ def _samples_zip(path, tz, source):
             samples += got
             used.append(f"{base} ({len(got):,} samples)")
     if not samples:
+        hint = ""
+        if any("physiological_cycles" in n for n in names):
+            hint = ("\nThis looks like WHOOP's summary export — that's "
+                    "context, not heart rate:\n  pass it as --context "
+                    f"{os.path.basename(path)} (recovery, workouts, sleep)")
         raise SystemExit(
             f"no continuous heart rate found inside {path}.\n"
-            "WHOOP's official summary export (physiological_cycles.csv, "
-            "sleeps.csv, ...) does not\ninclude the per-minute HR stream. "
-            "Two alternatives, both run entirely on your machine:\n"
+            "Per-minute HR routes (both run entirely on your machine):\n"
             "  1) python3 whoop_fetch.py --email you@... --start ... --end "
             "...   (unofficial app API)\n"
             "  2) if WHOOP syncs to Apple Health: iPhone Health app -> "
-            "Export All Health Data,\n     then --hr export.zip")
-    return samples, ["zip: using " + ", ".join(used)]
+            "Export All Health Data,\n     then --hr export.zip" + hint)
+    return samples, [], [], ["zip: using " + ", ".join(used)]
 
 
 # ---------------------------------------------------------------------------
@@ -265,13 +445,19 @@ def _samples_zip(path, tz, source):
 # ---------------------------------------------------------------------------
 
 class Meeting:
-    __slots__ = ("title", "start", "end", "attendees")
+    __slots__ = ("title", "start", "end", "attendees",
+                 "organizer", "hour", "b2b", "recurring")
 
-    def __init__(self, title, start, end, attendees):
+    def __init__(self, title, start, end, attendees,
+                 organizer=None, recurring=False):
         self.title = title
         self.start = start      # epoch seconds
         self.end = end
-        self.attendees = attendees  # sorted tuple of labels
+        self.attendees = attendees  # tuple of labels, calendar order
+        self.organizer = organizer  # label or None
+        self.hour = 0.0             # local start hour, set in load_calendar
+        self.b2b = False            # <10 min gap after the previous meeting
+        self.recurring = recurring
 
 
 def norm_attendee(raw, aliases):
@@ -305,7 +491,7 @@ def load_calendar(path, tz, me, aliases, rng=None, cal_name=None):
         raise SystemExit(f"unsupported calendar file type: {path}")
 
     meetings, seen = [], set()
-    for title, start, end, raw_attendees in events:
+    for title, start, end, raw_attendees, raw_org, recurring in events:
         labels = []
         for a in raw_attendees:
             lab = norm_attendee(a, aliases)
@@ -323,9 +509,19 @@ def load_calendar(path, tz, me, aliases, rng=None, cal_name=None):
         if key in seen:
             continue
         seen.add(key)
+        organizer = None
+        if raw_org and not (me and me in str(raw_org).lower()):
+            organizer = norm_attendee(raw_org, aliases)
         meetings.append(Meeting(title or "(untitled)", start, end,
-                                tuple(labels)))
+                                tuple(labels), organizer=organizer,
+                                recurring=recurring))
     meetings.sort(key=lambda m: m.start)
+    prev_end = None
+    for m in meetings:
+        local = datetime.fromtimestamp(m.start, tz)
+        m.hour = local.hour + local.minute / 60.0
+        m.b2b = prev_end is not None and (m.start - prev_end) < 10 * 60
+        prev_end = max(prev_end, m.end) if prev_end is not None else m.end
     return meetings
 
 
@@ -366,8 +562,12 @@ def _cal_json(path, tz):
         att = ev.get("attendees") or []
         att = [a.get("email") or a.get("name") if isinstance(a, dict) else a
                for a in att]
+        org = ev.get("organizer")
+        if isinstance(org, dict):
+            org = org.get("email") or org.get("name")
         out.append((title, parse_ts(start, tz).timestamp(),
-                    parse_ts(end, tz).timestamp(), att))
+                    parse_ts(end, tz).timestamp(), att, org,
+                    bool(ev.get("recurring"))))
     return out
 
 
@@ -390,7 +590,7 @@ def _cal_csv(path, tz):
                 continue
             att = re.split(r"[;,]", row.get(ak) or "") if ak else []
             out.append((row.get(tk) or "(untitled)", start, end,
-                        [a for a in att if a.strip()]))
+                        [a for a in att if a.strip()], None, False))
     return out
 
 
@@ -544,6 +744,8 @@ def _cal_ics_text(text, tz, rng):
                 continue
             cn = params.get("CN", "")
             who = f"{cn} <{value}>" if cn and cn != value else value
+            if name == "ORGANIZER" and who:
+                ev["organizer"] = who
             if who and who not in ev["attendees"]:
                 ev["attendees"].append(who)
 
@@ -557,15 +759,17 @@ def _cal_ics_text(text, tz, rng):
             continue
         end = ev.get("end") or ev["start"] + timedelta(minutes=30)
         title = ev.get("summary", "(untitled)")
+        org = ev.get("organizer")
         if ev.get("rrule") and not ev.get("recurid") and rng:
             dur = (end - ev["start"]).total_seconds()
             for s, e in _expand_rrule(ev["rrule"], ev["start"], dur,
                                       rng, ev["exdates"]):
                 if (ev.get("uid"), s) not in suppress:
-                    out.append((title, s, e, list(ev["attendees"])))
+                    out.append((title, s, e, list(ev["attendees"]), org, True))
         else:
             out.append((title, ev["start"].timestamp(), end.timestamp(),
-                        list(ev["attendees"])))
+                        list(ev["attendees"]), org,
+                        ev.get("recurid") is not None))
     return out
 
 
@@ -575,7 +779,7 @@ def _cal_ics_text(text, tz, rng):
 
 class Score:
     __slots__ = ("m", "dbpm", "z", "elev", "base", "base_sd", "mean",
-                 "coverage", "minutes")
+                 "coverage", "minutes", "active", "modeled", "pre", "linger")
 
     def __init__(self, **kw):
         for k, v in kw.items():
@@ -589,22 +793,34 @@ def busy_minutes(meetings):
     return busy
 
 
-def score_meetings(minutes, meetings, baseline_min, min_coverage):
+PRE_MIN = 15        # "dread" window before a meeting
+LINGER_MAX = 60     # how long we look for HR to settle afterwards
+ACTIVE_MODEL_CUTOFF = 0.5  # meetings more active than this leave the model
+
+
+def score_meetings(minutes, meetings, baseline_min, min_coverage,
+                   excluded=frozenset()):
     busy = busy_minutes(meetings)
     scored, skipped = [], 0
     for m in meetings:
         s_min, e_min = int(m.start // 60), int(math.ceil(m.end / 60))
-        inside = [minutes[t] for t in range(s_min, e_min) if t in minutes]
         dur = e_min - s_min
-        if dur <= 0 or len(inside) < max(8, min_coverage * dur):
+        avail = [t for t in range(s_min, e_min) if t in minutes]
+        if dur <= 0 or len(avail) < max(8, min_coverage * dur):
             skipped += 1
             continue
+        clean = [t for t in avail if t not in excluded]
+        active = 1 - len(clean) / len(avail)
+        # score on motion-free minutes when there are enough of them,
+        # otherwise score raw (and flag the meeting as active)
+        use_clean = len(clean) >= max(8, min_coverage * dur)
+        inside = [minutes[t] for t in (clean if use_clean else avail)]
         base = []
         for t in range(s_min - baseline_min, s_min):
-            if t in minutes and t not in busy:
+            if t in minutes and t not in busy and t not in excluded:
                 base.append(minutes[t])
         for t in range(e_min, e_min + baseline_min):
-            if t in minutes and t not in busy:
+            if t in minutes and t not in busy and t not in excluded:
                 base.append(minutes[t])
         if len(base) < 20:
             skipped += 1
@@ -613,11 +829,35 @@ def score_meetings(minutes, meetings, baseline_min, min_coverage):
         bsd = max(statistics.pstdev(base), 1.5)
         mean = statistics.fmean(inside)
         dbpm = mean - bmean
-        # share of meeting minutes clearly above the baseline noise band
+        # share of scored minutes clearly above the baseline noise band
         elev = sum(1 for v in inside if v > bmean + 1.5 * bsd) / len(inside)
-        scored.append(Score(m=m, dbpm=dbpm, z=dbpm / bsd, elev=elev,
-                            base=bmean, base_sd=bsd, mean=mean,
-                            coverage=len(inside) / dur, minutes=dur))
+
+        # dread: were you already elevated before it started?
+        pre_vals = [minutes[t] for t in range(s_min - PRE_MIN, s_min)
+                    if t in minutes and t not in busy and t not in excluded]
+        pre = statistics.fmean(pre_vals) - bmean if len(pre_vals) >= 8 else None
+
+        # linger: minutes after the end until HR settles halfway back
+        linger = 0.0 if dbpm <= 0 else None
+        if dbpm > 0:
+            target = bmean + dbpm / 2
+            window = []
+            for t in range(e_min, e_min + LINGER_MAX):
+                if t in busy:
+                    break  # censored by the next meeting
+                if t not in minutes:
+                    continue
+                window.append(minutes[t])
+                window = window[-5:]
+                if len(window) >= 3 and statistics.fmean(window) <= target:
+                    linger = float(t - e_min + 1)
+                    break
+
+        scored.append(Score(
+            m=m, dbpm=dbpm, z=dbpm / bsd, elev=elev, base=bmean, base_sd=bsd,
+            mean=mean, coverage=len(avail) / dur, minutes=dur,
+            active=active, modeled=active <= ACTIVE_MODEL_CUTOFF,
+            pre=pre, linger=linger))
     return scored, skipped
 
 
@@ -680,30 +920,99 @@ def ridge_loocv(X, y, grid=(0.5, 1, 2, 4, 8, 16, 32)):
     return best
 
 
-def person_table(scored, lam):
-    people = sorted({a for s in scored for a in s.m.attendees})
-    idx = {p: j for j, p in enumerate(people)}
-    X = [[1.0 if p in s.m.attendees else 0.0 for p in people] for s in scored]
-    y = [s.dbpm for s in scored]
+def _standardize(col):
+    mu = statistics.fmean(col)
+    sd = statistics.pstdev(col)
+    return [(v - mu) / sd if sd > 1e-9 else 0.0 for v in col]
+
+
+def control_matrix(model):
+    """Standardized context covariates: duration, time-of-day, size, b2b."""
+    hours = [s.m.hour for s in model]
+    cols = [
+        _standardize([float(s.minutes) for s in model]),
+        _standardize([math.sin(2 * math.pi * h / 24) for h in hours]),
+        _standardize([math.cos(2 * math.pi * h / 24) for h in hours]),
+        _standardize([float(len(s.m.attendees)) for s in model]),
+        _standardize([1.0 if s.m.b2b else 0.0 for s in model]),
+    ]
+    return [[c[i] for c in cols] for i in range(len(model))]
+
+
+def person_table(scored, lam, controls=False):
+    """-> (rows, lam, warnings). Fit uses only `modeled` meetings (active
+    walking/workout meetings are shown but kept out of the regression)."""
+    model = [s for s in scored if s.modeled]
+    people = sorted({a for s in model for a in s.m.attendees})
+    n = len(model)
+    X = [[1.0 if p in s.m.attendees else 0.0 for p in people] for s in model]
+    y = [s.dbpm for s in model]
+    warnings = []
+
+    if controls:
+        ctrl = control_matrix(model)
+        X = [X[i] + ctrl[i] for i in range(n)]
+        if len(X[0]) > n / 2:
+            warnings.append(f"{len(X[0])} predictors vs {n} meetings — "
+                            f"coefficients are heavily shrunk, treat with care")
 
     if lam == "auto":
         lam = ridge_loocv(X, y)
     beta, _, _ = ridge_fit(X, y, float(lam))
 
+    # leave-one-meeting-out jackknife -> deterministic CI per person
+    jk = []  # jk[i][j] = beta_j without meeting i
+    for i in range(n):
+        Xi = X[:i] + X[i + 1:]
+        yi = y[:i] + y[i + 1:]
+        try:
+            bi, _, _ = ridge_fit(Xi, yi, float(lam))
+            jk.append(bi)
+        except ValueError:
+            pass
+    ci = []
+    for j in range(len(people)):
+        if len(jk) >= 3:
+            vals = [b[j] for b in jk]
+            mu = statistics.fmean(vals)
+            se = math.sqrt((len(jk) - 1) / len(jk)
+                           * sum((v - mu) ** 2 for v in vals))
+            ci.append(1.96 * se)
+        else:
+            ci.append(float("inf"))
+
     rows = []
-    for p in people:
-        j = idx[p]
-        att = [y[i] for i in range(len(y)) if X[i][j]]
-        rest = [y[i] for i in range(len(y)) if not X[i][j]]
+    for j, p in enumerate(people):
+        att = [y[i] for i in range(n) if X[i][j]]
+        rest = [y[i] for i in range(n) if not X[i][j]]
         naive = (statistics.fmean(att) -
                  (statistics.fmean(rest) if rest else statistics.fmean(y)))
-        n = len(att)
-        rel = "high" if n >= 6 else ("med" if n >= 3 else "low")
-        rows.append({"attendee": p, "n": n, "naive": naive,
-                     "ridge": beta[j], "rel": rel,
+        cnt = len(att)
+        if cnt <= 2:
+            rel = "low"
+        elif ci[j] <= 1.5:
+            rel = "high"
+        elif ci[j] <= 3.5:
+            rel = "med"
+        else:
+            rel = "low"
+        rows.append({"attendee": p, "n": cnt, "naive": naive,
+                     "ridge": beta[j], "ci": ci[j], "rel": rel,
                      "label": person_label(beta[j], rel)})
     rows.sort(key=lambda r: -r["ridge"])
-    return rows, float(lam)
+
+    # co-attendance: flag pairs whose effects can't really be separated
+    for a in range(len(people)):
+        for b in range(a + 1, len(people)):
+            both = sum(1 for i in range(n) if X[i][a] and X[i][b])
+            either = sum(1 for i in range(n) if X[i][a] or X[i][b])
+            na = sum(1 for i in range(n) if X[i][a])
+            nb = sum(1 for i in range(n) if X[i][b])
+            if min(na, nb) >= 3 and either and both / either >= 0.8:
+                warnings.append(
+                    f"{people[a]} & {people[b]} share {both / either:.0%} of "
+                    f"their meetings — their effects are hard to separate")
+    return rows, float(lam), warnings
 
 
 def person_label(effect, rel):
@@ -746,14 +1055,23 @@ def day_summary(minutes, tz):
     return days
 
 
+def recovery_color(pct):
+    return GREEN if pct >= 67 else (AMBER if pct >= 34 else RED)
+
+
 def render(hr_path, cal_path, minutes, meetings, scored, skipped,
-           persons, tz, hidden):
+           persons, tz, hidden, daily=None, excluded=frozenset(),
+           warnings=(), controls=False):
+    daily = daily or {}
     out = []
     out.append(f"{tag('whoops')} {os.path.basename(hr_path)}  ->  "
                + dim("per-minute heart rate"))
     days = day_summary(minutes, tz)
     for d, n in days.items():
         line = f"          {d.strftime('%a %Y-%m-%d')}   {n:>6,} pts"
+        rec = daily.get(d.isoformat(), {}).get("recovery")
+        if rec is not None:
+            line += "   " + _fg(recovery_color(rec), f"rec {rec:3.0f}%")
         if n < 1440 * 0.8:
             line += "    " + _fg(AMBER, "partial wear")
         out.append(line)
@@ -763,7 +1081,13 @@ def render(hr_path, cal_path, minutes, meetings, scored, skipped,
     out.append(f"{tag('cal')} {os.path.basename(cal_path)}  ->  "
                + bold(f"{len(scored)} meetings, {n_att} attendees"))
     out.append(f"{tag('run')} scoring each meeting vs 90-min local baseline ...")
-    out.append(f"{tag('run')} fitting attendee model (ridge) ...")
+    if excluded:
+        n_ex = len(excluded & set(minutes))
+        out.append(f"{tag('run')} motion filter: "
+                   + dim(f"{n_ex:,} active minutes (steps/workouts) "
+                         f"excluded from scores and baselines"))
+    out.append(f"{tag('run')} fitting attendee model (ridge"
+               + (", with context controls" if controls else "") + ") ...")
     if skipped:
         out.append(f"{tag('skip')} "
                    + dim(f"{skipped} meetings dropped (low HR coverage "
@@ -771,30 +1095,51 @@ def render(hr_path, cal_path, minutes, meetings, scored, skipped,
     out.append("")
 
     # --- meeting table ---
+    has_motion = any(s.active > 0 for s in scored)
     out.append(bold("MEETING STRESS") + "   "
                + dim("mean HR over surrounding baseline"))
     out.append("")
-    hdr = f"  {'dbpm':>5}  {'z':>5}  {'elev':>4}  {'meeting':<18}  attendees"
+    act_hdr = f"  {'act':>4}" if has_motion else ""
+    hdr = (f"  {'dbpm':>5}  {'z':>5}  {'elev':>4}{act_hdr}  "
+           f"{'meeting':<18}  attendees")
     out.append(dim(hdr))
     vmax = max((abs(s.dbpm) for s in scored), default=1)
     for s in sorted(scored, key=lambda x: -x.dbpm):
-        title = s.m.title[:17] + "…" if len(s.m.title) > 18 else s.m.title
+        title = s.m.title[:16] + "…" if len(s.m.title) > 17 else s.m.title
+        if not s.modeled:
+            title = "~" + title
+        title = f" {title:<17}"
         txt = (20, 22, 26) if abs(s.dbpm) / vmax > 0.55 else (225, 228, 232)
-        cell = _bg(heat(s.dbpm, vmax), _fg(txt, f" {title:<17}"))
+        cell = _bg(heat(s.dbpm, vmax), _fg(txt, title))
         d = _fg(heat(s.dbpm, vmax * 0.65), f"{s.dbpm:+5.1f}")
+        act = ""
+        if has_motion:
+            act = ("  " + (_fg(AMBER, f"{s.active * 100:3.0f}%")
+                           if s.active > 0 else dim(f"{0:3.0f}%")))
         att = _fg(SLATE, ", ".join(s.m.attendees))
-        out.append(f"  {d}  {s.z:5.2f}  {s.elev * 100:3.0f}%  {cell}  {att}")
+        out.append(f"  {d}  {s.z:5.2f}  {s.elev * 100:3.0f}%{act}  {cell}  {att}")
+    if any(not s.modeled for s in scored):
+        out.append(dim("  ~ mostly walking/workout — shown, but kept out "
+                       "of the attendee model"))
+    dread = [s for s in scored if s.pre is not None and s.pre > 1.0]
+    if dread:
+        worst = max(dread, key=lambda s: s.pre)
+        out.append(dim("  most dreaded: ")
+                   + f"{worst.m.title} "
+                   + _fg(RED, f"{worst.pre:+.1f} bpm")
+                   + dim(" before it even starts"))
     out.append("")
 
     # --- person table ---
     out.append(bold("PER-PERSON") + "   "
-               + dim("ranked by ridge marginal effect (bpm)"))
+               + dim("ranked by ridge marginal effect (bpm), "
+                     "± jackknife 95% interval"))
     out.append("")
     name_w = max([len(p['attendee']) for p in persons] + [8])
     half = 9
     axis = "calming".rjust(half - 1) + " 0 " + "stress"
     out.append(dim(f"  {'attendee':<{name_w}}  {'n':>3}  {'naive':>6}  "
-                   f"{'ridge':>6}  {'rel':<4}  {axis}"))
+                   f"{'ridge':>6}  {'±ci':>5}  {'rel':<4}  {axis}"))
     emax = max([abs(p["ridge"]) for p in persons] + [1.0])
     for p in persons:
         L = round(min(1, abs(p["ridge"]) / emax) * (half - 1))
@@ -805,13 +1150,17 @@ def render(hr_path, cal_path, minutes, meetings, scored, skipped,
         else:
             bar = " " * (half - 1 - L) + _fg(heat(p["ridge"], emax), "█" * L) + dim("|") + " " * (half - 1)
         ridge_c = _fg(heat(p["ridge"], emax * 0.8), f"{p['ridge']:6.2f}")
+        ci = dim("  inf" if math.isinf(p["ci"]) else f"{p['ci']:5.1f}")
         label = _fg(LABEL_COLOR[p["label"]], p["label"])
         out.append(f"  {bold(p['attendee'].ljust(name_w))}  {p['n']:>3}  "
-                   f"{p['naive']:6.2f}  {ridge_c}  {p['rel']:<4}  {bar}   {label}")
+                   f"{p['naive']:6.2f}  {ridge_c}  {ci}  {p['rel']:<4}  "
+                   f"{bar}   {label}")
     if hidden:
         s = "s" if hidden != 1 else ""
         out.append(dim(f"  ( +{hidden} attendee{s} seen in <2 meetings — "
                        f"kept in model, hidden here )"))
+    for w in warnings:
+        out.append("  " + _fg(AMBER, "⚠ ") + dim(w))
     out.append("")
     return "\n".join(out)
 
@@ -830,6 +1179,7 @@ def redact(meetings, out_dir):
     for m in meetings:
         m.title = tmap[m.title]
         m.attendees = tuple(pmap[a] for a in m.attendees)
+        m.organizer = pmap.get(m.organizer) if m.organizer else None
     path = os.path.join(out_dir, "redaction_map.json")
     with open(path, "w") as f:
         json.dump({v: k for d in (pmap, tmap) for k, v in d.items()},
@@ -849,7 +1199,8 @@ def write_csvs(scored, persons, tz, out_dir):
         w = csv.writer(f)
         w.writerow(["date", "start", "end", "title", "minutes", "coverage",
                     "baseline_bpm", "baseline_sd", "mean_bpm", "dbpm", "z",
-                    "elev_pct", "attendees"])
+                    "elev_pct", "active_pct", "modeled", "pre_dbpm",
+                    "linger_min", "organizer", "size", "b2b", "attendees"])
         for s in sorted(scored, key=lambda x: -x.dbpm):
             st = datetime.fromtimestamp(s.m.start, tz)
             en = datetime.fromtimestamp(s.m.end, tz)
@@ -857,15 +1208,21 @@ def write_csvs(scored, persons, tz, out_dir):
                         s.m.title, s.minutes, f"{s.coverage:.2f}",
                         f"{s.base:.1f}", f"{s.base_sd:.1f}", f"{s.mean:.1f}",
                         f"{s.dbpm:.2f}", f"{s.z:.2f}", f"{s.elev * 100:.0f}",
-                        "; ".join(s.m.attendees)])
+                        f"{s.active * 100:.0f}", int(s.modeled),
+                        "" if s.pre is None else f"{s.pre:.2f}",
+                        "" if s.linger is None else f"{s.linger:.0f}",
+                        s.m.organizer or "", len(s.m.attendees),
+                        int(s.m.b2b), "; ".join(s.m.attendees)])
     ppath = os.path.join(out_dir, "person_scores.csv")
     with open(ppath, "w", newline="") as f:
         w = csv.writer(f)
         w.writerow(["attendee", "n_meetings", "naive_dbpm", "ridge_dbpm",
-                    "reliability", "label"])
+                    "ridge_ci", "reliability", "label"])
         for p in persons:
             w.writerow([p["attendee"], p["n"], f"{p['naive']:.2f}",
-                        f"{p['ridge']:.2f}", p["rel"], p["label"]])
+                        f"{p['ridge']:.2f}",
+                        "" if math.isinf(p["ci"]) else f"{p['ci']:.2f}",
+                        p["rel"], p["label"]])
     return mpath, ppath
 
 
@@ -899,6 +1256,17 @@ def main(argv=None):
                     help="pseudonymize attendees and meeting titles "
                          "(person_01, meeting_01, ...); the mapping is "
                          "written to redaction_map.json locally")
+    ap.add_argument("--steps", metavar="CSV",
+                    help="per-minute step counts (timestamp,steps); walking "
+                         "minutes are excluded from scores and baselines")
+    ap.add_argument("--workouts", metavar="CSV",
+                    help="workout intervals (start,end[,type]) to exclude")
+    ap.add_argument("--context", metavar="FILE",
+                    help="WHOOP summary export zip or daily.csv — adds "
+                         "recovery/HRV/RHR per day and workout windows")
+    ap.add_argument("--controls", action="store_true",
+                    help="add context covariates (duration, time of day, "
+                         "meeting size, back-to-back) to the ridge fit")
     ap.add_argument("--tz", default=None,
                     help="IANA timezone for naive timestamps + day grouping "
                          "(default: UTC)")
@@ -934,7 +1302,11 @@ def main(argv=None):
 
     if args.demo:
         import make_demo
-        args.hr, args.cal = make_demo.generate("demo")
+        paths = make_demo.generate("demo")
+        args.hr, args.cal = paths["hr"], paths["cal"]
+        args.steps = args.steps or paths.get("steps")
+        args.workouts = args.workouts or paths.get("workouts")
+        args.context = args.context or paths.get("daily")
         print(dim(f"demo data written to ./demo/"), file=sys.stderr)
     if not args.hr or not args.cal:
         ap.error("--hr and --cal are required (or use --demo)")
@@ -945,7 +1317,28 @@ def main(argv=None):
         aliases = {k.lower(): v for k, v in json.load(open(args.aliases)).items()}
     me = args.me.lower() if args.me else None
 
-    minutes = load_hr(args.hr, tz, source=args.hr_source)
+    streams = load_streams(args.hr, tz, source=args.hr_source)
+    minutes = streams["minutes"]
+    steps = dict(streams["steps"])
+    workouts = list(streams["workouts"])
+    daily = {}
+    for n in streams["notes"]:
+        print(dim(f"[hr] {n}"), file=sys.stderr)
+    if args.steps:
+        for mnt, v in load_steps_csv(args.steps, tz).items():
+            if steps.get(mnt, 0) < v:
+                steps[mnt] = v
+    if args.workouts:
+        workouts += load_workouts_csv(args.workouts, tz)
+    if args.context:
+        ctx = load_context(args.context, tz)
+        daily = ctx["daily"]
+        workouts += ctx["workouts"]
+        print(dim(f"[ctx] {os.path.basename(args.context)}: recovery for "
+                  f"{len(daily)} days, {len(ctx['workouts'])} workouts"),
+              file=sys.stderr)
+    excluded = build_excluded(steps, workouts)
+
     lo, hi = min(minutes) * 60, max(minutes) * 60 + 60
     meetings = load_calendar(args.cal, tz, me, aliases, rng=(lo, hi),
                              cal_name=args.cal_name)
@@ -957,17 +1350,19 @@ def main(argv=None):
         meetings = redact(meetings, args.out_dir)
 
     scored, skipped = score_meetings(minutes, meetings, args.baseline,
-                                     args.min_coverage)
+                                     args.min_coverage, excluded)
     if len(scored) < 3:
         raise SystemExit(f"only {len(scored)} scoreable meetings — "
                          f"not enough to fit anything")
-    persons, lam = person_table(scored, args.lam)
+    persons, lam, warnings = person_table(scored, args.lam,
+                                          controls=args.controls)
     shown = [p for p in persons if p["n"] >= args.min_n]
     hidden = len(persons) - len(shown)
 
     print()
     print(render(args.hr, args.cal, minutes, [s.m for s in scored], scored,
-                 skipped, shown, tz, hidden))
+                 skipped, shown, tz, hidden, daily=daily, excluded=excluded,
+                 warnings=warnings, controls=args.controls))
     mpath, ppath = write_csvs(scored, persons, tz, args.out_dir)
     print(dim(f"wrote {os.path.basename(mpath)}, {os.path.basename(ppath)}"))
     print()

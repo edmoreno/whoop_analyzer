@@ -187,5 +187,13 @@
       "senior_dev",
       "manager"
     ]
+  },
+  {
+    "title": "walk & talk 1:1",
+    "start": "2026-06-02T12:45:00",
+    "end": "2026-06-02T13:15:00",
+    "attendees": [
+      "ios_engg"
+    ]
   }
 ]

@@ -1,24 +1,30 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { binMinutes, scoreMeetings, personTable, daySummary, redact } from './analysis.js';
-import { loadHeartRate, loadCalendar } from './parsers.js';
-import { browserZone, zoneList, dayKey, fmtLocal } from './tz.js';
-import { FileCard, DayStrip, MeetingTable, PersonBoard, Spinner } from './components.jsx';
+import {
+  binMinutes, binSteps, buildExcluded, scoreMeetings, personTable,
+  daySummary, redact,
+} from './analysis.js';
+import { loadHeartRate, loadCalendar, loadContext } from './parsers.js';
+import { browserZone, zoneList, dayKey, dateIso, fmtLocal } from './tz.js';
+import {
+  FileCard, DayStrip, MeetingTable, PersonBoard, Spinner,
+} from './components.jsx';
 
 const DEFAULTS = {
-  tz: browserZone(), me: '', lam: '1.0', autoLam: false,
+  tz: browserZone(), me: '', lam: '1.0', autoLam: false, controls: false,
   baseline: 90, minCoverage: 0.5, redact: false, hrSource: 'whoop',
 };
 
 export default function App() {
   const [hrFile, setHrFile] = useState(null);
   const [calFile, setCalFile] = useState(null);
+  const [ctxFiles, setCtxFiles] = useState([]);
   const [opts, setOpts] = useState(DEFAULTS);
   const [busy, setBusy] = useState(null);      // status text while parsing
   const [progress, setProgress] = useState(0); // 0..1 for big zips
   const [error, setError] = useState(null);
   const [results, setResults] = useState(null);
   const [selected, setSelected] = useState(null); // highlighted person
-  const hrCache = useRef({ key: null, samples: null, notes: [] });
+  const hrCache = useRef({ key: null });
 
   const set = (k, v) => setOpts((o) => ({ ...o, [k]: v }));
 
@@ -32,16 +38,29 @@ export default function App() {
       setProgress(0);
       try {
         const hrKey = `${hrFile.name}|${hrFile.size}|${hrFile.lastModified}|${opts.tz}|${opts.hrSource}`;
-        let { samples, notes } = hrCache.current.key === hrKey
-          ? hrCache.current
+        let hr = hrCache.current.key === hrKey ? hrCache.current.value
           : await loadHeartRate(hrFile, opts.tz, opts.hrSource,
               (p) => !cancelled && setProgress(p));
         if (cancelled) return;
-        hrCache.current = { key: hrKey, samples, notes };
+        hrCache.current = { key: hrKey, value: hr };
+
+        setBusy('reading context…');
+        const iso = (sec) => dateIso(sec, opts.tz);
+        const daily = new Map();
+        let workouts = [...hr.workouts];
+        let stepRecs = [...hr.stepRecs];
+        for (const f of ctxFiles) {
+          const got = await loadContext(f, opts.tz, iso);
+          for (const [k, v] of got.daily) daily.set(k, v);
+          workouts = workouts.concat(got.workouts);
+          stepRecs = stepRecs.concat(got.stepRecs);
+        }
+        if (cancelled) return;
+        const minutes = binMinutes(hr.samples);
+        if (!minutes.size) throw new Error('no usable heart-rate samples');
+        const excluded = buildExcluded(binSteps(stepRecs), workouts);
 
         setBusy('reading calendar…');
-        const minutes = binMinutes(samples);
-        if (!minutes.size) throw new Error('no usable heart-rate samples');
         const keys = [...minutes.keys()];
         const lo = Math.min(...keys) * 60, hi = Math.max(...keys) * 60 + 60;
         const cal = await loadCalendar(calFile, opts.tz, { me: opts.me, lo, hi });
@@ -56,18 +75,23 @@ export default function App() {
 
         setBusy('scoring…');
         const { scored, skipped } = scoreMeetings(
-          minutes, meetings, Number(opts.baseline) || 90, opts.minCoverage);
+          minutes, meetings, Number(opts.baseline) || 90, opts.minCoverage,
+          excluded);
         if (scored.length < 3) {
           throw new Error(`only ${scored.length} scoreable meeting(s) — not enough to fit anything (is the strap data covering your meetings?)`);
         }
-        const { rows: persons, lam } = personTable(scored, opts.autoLam ? 'auto' : Number(opts.lam) || 1.0);
+        const { rows: persons, lam, warnings } = personTable(
+          scored, opts.autoLam ? 'auto' : Number(opts.lam) || 1.0, opts.controls);
         const days = daySummary(minutes, (m) => dayKey(m, opts.tz));
+        let excludedCount = 0;
+        for (const m of excluded) if (minutes.has(m)) excludedCount++;
         if (cancelled) return;
         setResults({
-          days, scored, persons, skipped, lam, redactMap,
+          days, daily, scored, persons, skipped, lam, redactMap, warnings,
+          excludedCount,
           totalPts: minutes.size,
           attendees: new Set(scored.flatMap((s) => s.meeting.attendees)).size,
-          notes: [...notes, ...cal.notes],
+          notes: [...hr.notes, ...cal.notes],
         });
         setSelected(null);
       } catch (e) {
@@ -77,19 +101,20 @@ export default function App() {
       }
     })();
     return () => { cancelled = true; };
-  }, [hrFile, calFile, opts]);
+  }, [hrFile, calFile, ctxFiles, opts]);
 
   const loadDemo = async () => {
     setError(null);
     setBusy('loading demo…');
     try {
-      const [hr, cal] = await Promise.all([
-        fetch('demo/hr.csv').then((r) => r.blob()),
-        fetch('demo/calendar_events.json').then((r) => r.blob()),
-      ]);
+      const get = async (n) => new File([await (await fetch(`demo/${n}`)).blob()], n);
+      const [hr, cal, steps, workouts, daily] = await Promise.all(
+        ['hr.csv', 'calendar_events.json', 'steps.csv', 'workouts.csv',
+          'daily.csv'].map(get));
       setOpts((o) => ({ ...o, tz: 'UTC', me: '' }));
-      setHrFile(new File([hr], 'hr.csv'));
-      setCalFile(new File([cal], 'calendar_events.json'));
+      setCtxFiles([steps, workouts, daily]);
+      setHrFile(hr);
+      setCalFile(cal);
     } catch {
       setBusy(null);
       setError('could not load the bundled demo files');
@@ -110,16 +135,24 @@ export default function App() {
 
       <section className="inputs">
         <FileCard
-          kind="hr" file={hrFile} onFile={setHrFile}
+          kind="hr" file={hrFile} onFiles={(fs) => setHrFile(fs[0])}
           title="heart rate"
           hint="WHOOP hr.csv · Apple Health export.zip · any time+bpm CSV/JSON"
           accept=".csv,.json,.xml,.zip"
         />
         <FileCard
-          kind="cal" file={calFile} onFile={setCalFile}
+          kind="cal" file={calFile} onFiles={(fs) => setCalFile(fs[0])}
           title="calendar"
           hint="Google Calendar export .zip · .ics · events .json/.csv"
           accept=".ics,.ical,.json,.csv,.zip"
+        />
+        <FileCard
+          kind="ctx" files={ctxFiles} multiple
+          onFiles={(fs) => setCtxFiles((cur) => [...cur, ...fs])}
+          onClear={() => setCtxFiles([])}
+          title="context (optional)"
+          hint="WHOOP summary export .zip · steps.csv · workouts.csv · daily.csv — enables the motion filter + recovery badges"
+          accept=".csv,.zip"
         />
         <div className="card options">
           <div className="card-title">options</div>
@@ -148,12 +181,19 @@ export default function App() {
             <label className="check"><input type="checkbox" checked={opts.redact}
               onChange={(e) => set('redact', e.target.checked)} /> redact names</label>
           </div>
-          <label>Apple Health source
-            <select value={opts.hrSource} onChange={(e) => set('hrSource', e.target.value)}>
-              <option value="whoop">whoop only</option>
-              <option value="any">any source</option>
-            </select>
-          </label>
+          <div className="opt-row">
+            <label className="check" title="duration, time of day, meeting size, back-to-back — careful with one week of data">
+              <input type="checkbox" checked={opts.controls}
+                onChange={(e) => set('controls', e.target.checked)} /> context controls
+            </label>
+            <label className="check" style={{ flex: 1 }}>
+              <select value={opts.hrSource} style={{ marginTop: 0 }}
+                onChange={(e) => set('hrSource', e.target.value)}>
+                <option value="whoop">whoop only</option>
+                <option value="any">any HR source</option>
+              </select>
+            </label>
+          </div>
         </div>
       </section>
 
@@ -162,7 +202,8 @@ export default function App() {
           <p>
             Drop your <b>WHOOP heart-rate data</b> and a <b>calendar export</b> above.
             Every meeting is scored against a ±{opts.baseline}-minute local baseline, then a
-            ridge regression over attendees works out who <i>actually</i> moves your heart rate.
+            ridge regression over attendees works out who <i>actually</i> moves your heart rate
+            — with jackknife error bars, and walking meetings filtered out of the verdict.
           </p>
           <p>
             Everything — unzipping, parsing, regression — runs in your browser.
@@ -176,7 +217,8 @@ export default function App() {
       {error && <div className="error">⚠ {error}</div>}
 
       {results && !busy && (
-        <Results results={results} tz={opts.tz} selected={selected} setSelected={setSelected} />
+        <Results results={results} tz={opts.tz} controls={opts.controls}
+          selected={selected} setSelected={setSelected} />
       )}
 
       <footer>
@@ -188,32 +230,50 @@ export default function App() {
   );
 }
 
-function Results({ results, tz, selected, setSelected }) {
-  const { days, scored, persons, skipped, lam, redactMap, totalPts, attendees, notes } = results;
+function Results({ results, tz, controls, selected, setSelected }) {
+  const {
+    days, daily, scored, persons, skipped, lam, redactMap, warnings,
+    excludedCount, totalPts, attendees, notes,
+  } = results;
+  const dread = scored.filter((s) => s.pre !== null && s.pre > 1);
+  const worstDread = dread.length
+    ? dread.reduce((a, b) => (a.pre > b.pre ? a : b)) : null;
   return (
     <>
       <section className="summary-line">
         <span><b>{totalPts.toLocaleString()}</b> HR points</span>
         <span><b>{scored.length}</b> meetings scored{skipped ? ` (${skipped} skipped)` : ''}</span>
         <span><b>{attendees}</b> attendees</span>
-        <span>ridge λ = <b>{lam}</b></span>
+        {excludedCount > 0 && (
+          <span title="walking / workout minutes excluded from scores and baselines">
+            <b>{excludedCount.toLocaleString()}</b> active min filtered
+          </span>
+        )}
+        <span>ridge λ = <b>{lam}</b>{controls ? ' + controls' : ''}</span>
         {notes.map((n, i) => <span className="note" key={i}>{n}</span>)}
       </section>
 
-      <DayStrip days={days} />
+      <DayStrip days={days} daily={daily} />
 
       <section className="card block">
         <div className="card-title">meeting stress
           <span className="sub">mean HR over the surrounding baseline</span>
         </div>
         <MeetingTable scored={scored} tz={tz} fmtLocal={fmtLocal} selected={selected} />
+        {worstDread && (
+          <div className="dread-note">
+            most dreaded: <b>{worstDread.meeting.title}</b>
+            <span className="dread-val"> +{worstDread.pre.toFixed(1)} bpm</span> before it even starts
+          </div>
+        )}
       </section>
 
       <section className="card block">
         <div className="card-title">the leaderboard
-          <span className="sub">ranked by ridge marginal effect (bpm) — click a row to trace their meetings</span>
+          <span className="sub">ridge marginal effect (bpm) ± jackknife 95% interval — click a row to trace their meetings</span>
         </div>
         <PersonBoard persons={persons} selected={selected} setSelected={setSelected} />
+        {warnings.map((w, i) => <div className="warn" key={i}>⚠ {w}</div>)}
       </section>
 
       <section className="downloads">
@@ -239,21 +299,28 @@ const csvEsc = (v) => {
 };
 
 function meetingCsv(scored, tz) {
-  const head = 'date,start,end,title,minutes,coverage,baseline_bpm,baseline_sd,mean_bpm,dbpm,z,elev_pct,attendees';
+  const head = 'date,start,end,title,minutes,coverage,baseline_bpm,baseline_sd,'
+    + 'mean_bpm,dbpm,z,elev_pct,active_pct,modeled,pre_dbpm,linger_min,'
+    + 'organizer,size,b2b,attendees';
   const rows = scored.map((s) => {
     const st = fmtLocal(s.meeting.start, tz), en = fmtLocal(s.meeting.end, tz);
     return [st.slice(0, 10), st.slice(11), en.slice(11), csvEsc(s.meeting.title),
       s.minutes, s.coverage.toFixed(2), s.base.toFixed(1), s.baseSd.toFixed(1),
       s.mean.toFixed(1), s.dbpm.toFixed(2), s.z.toFixed(2), (s.elev * 100).toFixed(0),
+      (s.active * 100).toFixed(0), s.modeled ? 1 : 0,
+      s.pre === null ? '' : s.pre.toFixed(2),
+      s.linger === null ? '' : s.linger.toFixed(0),
+      s.meeting.organizer || '', s.meeting.attendees.length, s.meeting.b2b ? 1 : 0,
       csvEsc(s.meeting.attendees.join('; '))].join(',');
   });
   return [head, ...rows].join('\n');
 }
 
 function personCsv(persons) {
-  const head = 'attendee,n_meetings,naive_dbpm,ridge_dbpm,reliability,label';
+  const head = 'attendee,n_meetings,naive_dbpm,ridge_dbpm,ridge_ci,reliability,label';
   return [head, ...persons.map((p) =>
-    [csvEsc(p.attendee), p.n, p.naive.toFixed(2), p.ridge.toFixed(2), p.rel, p.label].join(','),
+    [csvEsc(p.attendee), p.n, p.naive.toFixed(2), p.ridge.toFixed(2),
+      Number.isFinite(p.ci) ? p.ci.toFixed(2) : '', p.rel, p.label].join(','),
   )].join('\n');
 }
 

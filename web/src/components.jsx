@@ -28,49 +28,81 @@ export function Spinner({ text, progress }) {
   );
 }
 
-export function FileCard({ kind, file, onFile, title, hint, accept }) {
+const KIND_ICON = { hr: '❤️', cal: '📅', ctx: '🚶' };
+
+export function FileCard({ kind, file, files, multiple, onFiles, onClear, title, hint, accept }) {
   const input = useRef(null);
   const [over, setOver] = useState(false);
+  const loaded = multiple ? files && files.length > 0 : Boolean(file);
   return (
     <div
-      className={`card drop ${over ? 'over' : ''} ${file ? 'loaded' : ''}`}
+      className={`card drop ${over ? 'over' : ''} ${loaded ? 'loaded' : ''}`}
       onClick={() => input.current.click()}
       onDragOver={(e) => { e.preventDefault(); setOver(true); }}
       onDragLeave={() => setOver(false)}
       onDrop={(e) => {
         e.preventDefault();
         setOver(false);
-        if (e.dataTransfer.files[0]) onFile(e.dataTransfer.files[0]);
+        const fs = [...e.dataTransfer.files];
+        if (fs.length) onFiles(multiple ? fs : fs.slice(0, 1));
       }}
     >
-      <input ref={input} type="file" accept={accept} hidden
-        onChange={(e) => e.target.files[0] && onFile(e.target.files[0])} />
-      <div className="card-title">{kind === 'hr' ? '❤️' : '📅'} {title}</div>
-      {file ? (
+      <input ref={input} type="file" accept={accept} hidden multiple={multiple}
+        onChange={(e) => {
+          const fs = [...e.target.files];
+          if (fs.length) onFiles(multiple ? fs : fs.slice(0, 1));
+          e.target.value = '';
+        }} />
+      <div className="card-title">{KIND_ICON[kind]} {title}</div>
+      {loaded ? (
         <div className="file-loaded">
-          <span className="fname">{file.name}</span>
-          <span className="fsize">{(file.size / 1024).toFixed(0)} KB</span>
+          {(multiple ? files : [file]).map((f) => (
+            <div key={f.name + f.size}>
+              <span className="fname">{f.name}</span>
+              <span className="fsize">{(f.size / 1024).toFixed(0)} KB</span>
+            </div>
+          ))}
+          {multiple && (
+            <button className="clear-btn"
+              onClick={(e) => { e.stopPropagation(); onClear(); }}>
+              ✕ clear
+            </button>
+          )}
         </div>
       ) : (
-        <div className="drop-hint">drop a file or click<br /><span>{hint}</span></div>
+        <div className="drop-hint">drop {multiple ? 'files' : 'a file'} or click<br /><span>{hint}</span></div>
       )}
     </div>
   );
 }
 
-export function DayStrip({ days }) {
+function recoveryColor(pct) {
+  return pct >= 67 ? `rgb(${GREEN.join(',')})`
+    : pct >= 34 ? '#e5c07b' : `rgb(${RED.join(',')})`;
+}
+
+export function DayStrip({ days, daily }) {
   return (
     <section className="daystrip">
-      {days.map((d) => (
-        <div key={d.day} className={`day ${d.partial ? 'partial' : ''}`}
-          title={`${d.pts.toLocaleString()} HR points${d.partial ? ' — partial wear' : ''}`}>
-          <div className="day-name">{d.day.slice(0, 3)}</div>
-          <div className="day-date">{d.day.slice(9)}</div>
-          <div className="day-fill"><div style={{ height: `${Math.min(100, (d.pts / 1440) * 100)}%` }} /></div>
-          <div className="day-pts">{d.pts.toLocaleString()}</div>
-          {d.partial && <div className="day-flag">partial</div>}
-        </div>
-      ))}
+      {days.map((d) => {
+        const rec = daily && daily.get(d.day.slice(4))?.recovery;
+        return (
+          <div key={d.day} className={`day ${d.partial ? 'partial' : ''}`}
+            title={`${d.pts.toLocaleString()} HR points${d.partial ? ' — partial wear' : ''}`
+              + (rec !== undefined ? ` — recovery ${rec}%` : '')}>
+            <div className="day-name">{d.day.slice(0, 3)}</div>
+            <div className="day-date">{d.day.slice(9)}</div>
+            <div className="day-fill"><div style={{ height: `${Math.min(100, (d.pts / 1440) * 100)}%` }} /></div>
+            <div className="day-pts">{d.pts.toLocaleString()}</div>
+            {rec !== undefined && (
+              <div className="day-rec" style={{ color: recoveryColor(rec) }}>
+                ● {Math.round(rec)}%
+              </div>
+            )}
+            {d.partial && <div className="day-flag">partial</div>}
+          </div>
+        );
+      })}
     </section>
   );
 }
@@ -78,18 +110,21 @@ export function DayStrip({ days }) {
 export function MeetingTable({ scored, tz, fmtLocal, selected }) {
   const [open, setOpen] = useState(null);
   const vmax = Math.max(...scored.map((s) => Math.abs(s.dbpm)), 0.1);
+  const hasMotion = scored.some((s) => s.active > 0);
   return (
     <div className="mtable">
-      <div className="mrow mhead">
+      <div className={`mrow mhead ${hasMotion ? 'with-act' : ''}`}>
         <span className="num">dbpm</span><span className="num">z</span>
-        <span className="num">elev</span><span>meeting</span><span>attendees</span>
+        <span className="num">elev</span>
+        {hasMotion && <span className="num">act</span>}
+        <span>meeting</span><span>attendees</span>
       </div>
       {scored.map((s, i) => {
         const dimmed = selected && !s.meeting.attendees.includes(selected);
         return (
           <div key={i}>
             <div
-              className={`mrow ${dimmed ? 'dimmed' : ''} ${open === i ? 'open' : ''}`}
+              className={`mrow ${hasMotion ? 'with-act' : ''} ${dimmed ? 'dimmed' : ''} ${s.modeled ? '' : 'unmodeled'} ${open === i ? 'open' : ''}`}
               onClick={() => setOpen(open === i ? null : i)}
             >
               <span className="num strong" style={{ color: solid(s.dbpm) }}>
@@ -97,12 +132,20 @@ export function MeetingTable({ scored, tz, fmtLocal, selected }) {
               </span>
               <span className="num">{s.z.toFixed(2)}</span>
               <span className="num">{Math.round(s.elev * 100)}%</span>
+              {hasMotion && (
+                <span className={`num ${s.active > 0 ? 'act-hot' : 'act-dim'}`}>
+                  {Math.round(s.active * 100)}%
+                </span>
+              )}
               <span className="mtitle">
                 <span className="mbar" style={{
                   width: `${(Math.abs(s.dbpm) / vmax) * 100}%`,
                   background: heat(s.dbpm, vmax),
                 }} />
-                <span className="mtext">{s.meeting.title}</span>
+                <span className="mtext">
+                  {!s.modeled && <span className="walk-badge" title="mostly walking/workout — shown, but kept out of the attendee model">🚶 </span>}
+                  {s.meeting.title}
+                </span>
               </span>
               <span className="chips">
                 {s.meeting.attendees.map((a) => (
@@ -116,6 +159,11 @@ export function MeetingTable({ scored, tz, fmtLocal, selected }) {
                 {' · '}{s.minutes} min · coverage {(s.coverage * 100).toFixed(0)}%
                 {' · '}baseline {s.base.toFixed(1)} ± {s.baseSd.toFixed(1)} bpm
                 {' · '}meeting mean {s.mean.toFixed(1)} bpm
+                {s.active > 0 && <> · <b>{Math.round(s.active * 100)}% active</b>{s.modeled ? ' (filtered out of the score)' : ' — excluded from the model'}</>}
+                {s.pre !== null && <> · dread {s.pre >= 0 ? '+' : ''}{s.pre.toFixed(1)} bpm</>}
+                {s.linger !== null && s.linger > 0 && <> · lingered {s.linger.toFixed(0)} min after</>}
+                {s.meeting.organizer && <> · organized by {s.meeting.organizer}</>}
+                {s.meeting.b2b && <> · back-to-back</>}
               </div>
             )}
           </div>
@@ -135,7 +183,10 @@ const LABEL_CLASS = {
 };
 
 export function PersonBoard({ persons, selected, setSelected }) {
-  const emax = Math.max(...persons.map((p) => Math.abs(p.ridge)), 1.0);
+  const emax = Math.max(
+    ...persons.map((p) => Math.abs(p.ridge) + (Number.isFinite(p.ci) ? p.ci : 0)),
+    1.0);
+  const pct = (v) => Math.max(0, Math.min(100, 50 + (50 * v) / emax));
   return (
     <div className="pboard">
       <div className="prow phead">
@@ -154,19 +205,24 @@ export function PersonBoard({ persons, selected, setSelected }) {
           <span className="num naive" title="mean dbpm of their meetings minus everyone else's — confounded!">
             {p.naive.toFixed(2)}
           </span>
-          <span className="num strong" style={{ color: solid(p.ridge) }}>{p.ridge.toFixed(2)}</span>
-          <span className="diverge">
-            <span className="half left">
-              {p.ridge < 0 && <span className="dbar" style={{
-                width: `${(Math.abs(p.ridge) / emax) * 100}%`, background: solid(p.ridge),
-              }} />}
-            </span>
+          <span className="num strong" style={{ color: solid(p.ridge) }}
+            title={Number.isFinite(p.ci) ? `±${p.ci.toFixed(1)} bpm (jackknife 95%)` : 'interval unavailable'}>
+            {p.ridge.toFixed(2)}
+            {Number.isFinite(p.ci) && <span className="ci-txt"> ±{p.ci.toFixed(1)}</span>}
+          </span>
+          <span className="track">
             <span className="zero" />
-            <span className="half">
-              {p.ridge >= 0 && <span className="dbar" style={{
-                width: `${(Math.abs(p.ridge) / emax) * 100}%`, background: solid(p.ridge),
-              }} />}
-            </span>
+            {Number.isFinite(p.ci) && (
+              <span className="whisker" style={{
+                left: `${pct(p.ridge - p.ci)}%`,
+                width: `${pct(p.ridge + p.ci) - pct(p.ridge - p.ci)}%`,
+              }} />
+            )}
+            <span className="dbar" style={{
+              left: `${Math.min(50, pct(p.ridge))}%`,
+              width: `${Math.abs(pct(p.ridge) - 50)}%`,
+              background: solid(p.ridge),
+            }} />
           </span>
           <span className={`label ${LABEL_CLASS[p.label] || ''}`}>{p.label}</span>
         </div>
