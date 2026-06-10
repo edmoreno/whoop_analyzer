@@ -95,8 +95,10 @@ def heat(value, vmax):
 # heart-rate loading -> {epoch_minute: bpm}
 # ---------------------------------------------------------------------------
 
-TIME_KEYS = ("timestamp", "time", "datetime", "date", "ts", "start")
-BPM_KEYS = ("bpm", "hr", "heart_rate", "heartrate", "value", "data")
+TIME_KEYS = ("timestamp", "time", "datetime", "date", "ts", "start",
+             "timestamp_gmt", "time_utc", "datetime_utc")
+BPM_KEYS = ("bpm", "hr", "heart_rate", "heartrate", "value", "data",
+            "beats_per_minute", "heart_rate_bpm")
 
 
 def parse_ts(v, tz):
@@ -121,40 +123,26 @@ def _pick(keys, candidates):
     return None
 
 
-def load_hr(path, tz):
-    samples = []  # (epoch_sec, bpm)
+def load_hr(path, tz, source="whoop"):
     ext = os.path.splitext(path)[1].lower()
+    notes = []
     if ext == ".csv":
         with open(path, newline="") as f:
-            rdr = csv.DictReader(f)
-            tk = _pick(rdr.fieldnames or [], TIME_KEYS)
-            bk = _pick(rdr.fieldnames or [], BPM_KEYS)
-            if not tk or not bk:
-                raise SystemExit(f"could not find time/bpm columns in {path} "
-                                 f"(saw {rdr.fieldnames})")
-            for row in rdr:
-                try:
-                    t = parse_ts(row[tk], tz)
-                    samples.append((t.timestamp(), float(row[bk])))
-                except (ValueError, TypeError):
-                    continue
+            samples = _samples_csv(f, tz)
+        if not samples:
+            raise SystemExit(f"could not find time/bpm columns in {path}")
     elif ext == ".json":
-        data = json.load(open(path))
-        if isinstance(data, dict):
-            data = data.get("values") or data.get("records") or []
-        for row in data:
-            if isinstance(row, dict):
-                tk = _pick(row.keys(), TIME_KEYS)
-                bk = _pick(row.keys(), BPM_KEYS)
-                if tk and bk:
-                    t = parse_ts(row[tk], tz)
-                    samples.append((t.timestamp(), float(row[bk])))
-            elif isinstance(row, (list, tuple)) and len(row) >= 2:
-                samples.append((parse_ts(row[0], tz).timestamp(), float(row[1])))
-    elif ext in (".xml", ".zip"):
-        samples = load_apple_health(path, tz)
+        with open(path) as f:
+            samples = _samples_json(f, tz)
+    elif ext == ".xml":
+        with open(path, encoding="utf-8") as f:
+            samples, notes = _samples_apple(f, source)
+    elif ext == ".zip":
+        samples, notes = _samples_zip(path, tz, source)
     else:
         raise SystemExit(f"unsupported HR file type: {path}")
+    for n in notes:
+        print(dim(f"[hr] {n}"), file=sys.stderr)
     if not samples:
         raise SystemExit(f"no heart-rate samples found in {path}")
 
@@ -166,30 +154,110 @@ def load_hr(path, tz):
     return {m: sum(v) / len(v) for m, v in by_min.items()}
 
 
-def load_apple_health(path, tz):
-    from xml.etree.ElementTree import iterparse
-    if path.lower().endswith(".zip"):
-        zf = zipfile.ZipFile(path)
-        name = next((n for n in zf.namelist() if n.endswith("export.xml")), None)
-        if not name:
-            raise SystemExit("no export.xml inside the Apple Health zip")
-        fh = io.TextIOWrapper(zf.open(name), encoding="utf-8")
-    else:
-        fh = open(path, encoding="utf-8")
+def _samples_csv(f, tz):
+    rdr = csv.DictReader(f)
+    tk = _pick(rdr.fieldnames or [], TIME_KEYS)
+    bk = _pick(rdr.fieldnames or [], BPM_KEYS)
+    if not tk or not bk:
+        return []
     out = []
+    for row in rdr:
+        try:
+            out.append((parse_ts(row[tk], tz).timestamp(), float(row[bk])))
+        except (ValueError, TypeError, KeyError):
+            continue
+    return out
+
+
+def _samples_json(f, tz):
+    try:
+        data = json.load(f)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return []
+    if isinstance(data, dict):
+        data = data.get("values") or data.get("records") or []
+    out = []
+    for row in data:
+        try:
+            if isinstance(row, dict):
+                tk = _pick(row.keys(), TIME_KEYS)
+                bk = _pick(row.keys(), BPM_KEYS)
+                if tk and bk:
+                    out.append((parse_ts(row[tk], tz).timestamp(),
+                                float(row[bk])))
+            elif isinstance(row, (list, tuple)) and len(row) >= 2:
+                out.append((parse_ts(row[0], tz).timestamp(), float(row[1])))
+        except (ValueError, TypeError):
+            continue
+    return out
+
+
+def _samples_apple(fh, source):
+    """Apple Health export.xml -> samples from the requested source."""
+    from xml.etree.ElementTree import iterparse
+    want = (source or "whoop").lower()
+    match, other = [], []
     for _, el in iterparse(fh, events=("end",)):
         if el.tag == "Record":
             if el.get("type") == "HKQuantityTypeIdentifierHeartRate":
+                try:
+                    t = datetime.strptime(el.get("startDate"),
+                                          "%Y-%m-%d %H:%M:%S %z")
+                    rec = (t.timestamp(), float(el.get("value")))
+                except (ValueError, TypeError):
+                    el.clear()
+                    continue
                 src = (el.get("sourceName") or "").lower()
-                if "whoop" in src or not src:
-                    try:
-                        t = datetime.strptime(el.get("startDate"),
-                                              "%Y-%m-%d %H:%M:%S %z")
-                        out.append((t.timestamp(), float(el.get("value"))))
-                    except (ValueError, TypeError):
-                        pass
+                (match if want == "any" or want in src else other).append(rec)
             el.clear()
-    return out
+    if match:
+        return match, []
+    if other:
+        return other, [f"no '{want}' heart-rate records in Apple Health "
+                       f"export — using all sources ({len(other):,} samples)"]
+    return [], []
+
+
+def _samples_zip(path, tz, source):
+    """Apple Health export.zip, or any export zip containing HR csv/json."""
+    zf = zipfile.ZipFile(path)
+    names = zf.namelist()
+    xml = next((n for n in names if n.endswith("export.xml")), None)
+    if xml:
+        with io.TextIOWrapper(zf.open(xml), encoding="utf-8") as f:
+            samples, notes = _samples_apple(f, source)
+        return samples, [f"apple health: {os.path.basename(xml)}"] + notes
+
+    samples, used = [], []
+    for n in names:
+        base = os.path.basename(n)
+        if not base or base.startswith("."):
+            continue
+        low = n.lower()
+        if low.endswith(".csv"):
+            with io.TextIOWrapper(zf.open(n), encoding="utf-8",
+                                  errors="replace") as f:
+                got = _samples_csv(f, tz)
+        elif low.endswith(".json"):
+            with io.TextIOWrapper(zf.open(n), encoding="utf-8",
+                                  errors="replace") as f:
+                got = _samples_json(f, tz)
+        else:
+            continue
+        if got:
+            samples += got
+            used.append(f"{base} ({len(got):,} samples)")
+    if not samples:
+        raise SystemExit(
+            f"no continuous heart rate found inside {path}.\n"
+            "WHOOP's official summary export (physiological_cycles.csv, "
+            "sleeps.csv, ...) does not\ninclude the per-minute HR stream. "
+            "Two alternatives, both run entirely on your machine:\n"
+            "  1) python3 whoop_fetch.py --email you@... --start ... --end "
+            "...   (unofficial app API)\n"
+            "  2) if WHOOP syncs to Apple Health: iPhone Health app -> "
+            "Export All Health Data,\n     then --hr export.zip")
+    return samples, ["zip: using " + ", ".join(used)]
 
 
 # ---------------------------------------------------------------------------
@@ -222,18 +290,21 @@ def norm_attendee(raw, aliases):
     return label or None
 
 
-def load_calendar(path, tz, me, aliases, rng=None):
+def load_calendar(path, tz, me, aliases, rng=None, cal_name=None):
     ext = os.path.splitext(path)[1].lower()
     if ext == ".json":
         events = _cal_json(path, tz)
     elif ext == ".csv":
         events = _cal_csv(path, tz)
     elif ext in (".ics", ".ical"):
-        events = _cal_ics(path, tz, rng)
+        events = _cal_ics_text(open(path, encoding="utf-8",
+                                    errors="replace").read(), tz, rng)
+    elif ext == ".zip":
+        events = _cal_zip(path, tz, rng, cal_name)
     else:
         raise SystemExit(f"unsupported calendar file type: {path}")
 
-    meetings = []
+    meetings, seen = [], set()
     for title, start, end, raw_attendees in events:
         labels = []
         for a in raw_attendees:
@@ -248,10 +319,33 @@ def load_calendar(path, tz, me, aliases, rng=None):
             continue
         if end - start < 5 * 60 or end - start > 8 * 3600:
             continue
+        key = (round(start), round(end), title)  # same event in two calendars
+        if key in seen:
+            continue
+        seen.add(key)
         meetings.append(Meeting(title or "(untitled)", start, end,
                                 tuple(labels)))
     meetings.sort(key=lambda m: m.start)
     return meetings
+
+
+def _cal_zip(path, tz, rng, cal_name):
+    """Google Calendar / Takeout export zip: one .ics per calendar."""
+    zf = zipfile.ZipFile(path)
+    members = [n for n in zf.namelist()
+               if n.lower().endswith((".ics", ".ical"))]
+    if cal_name:
+        members = [n for n in members if cal_name.lower() in n.lower()]
+    if not members:
+        what = f" matching '{cal_name}'" if cal_name else ""
+        raise SystemExit(f"no .ics files{what} inside {path}")
+    events = []
+    for n in members:
+        got = _cal_ics_text(zf.read(n).decode("utf-8", "replace"), tz, rng)
+        events += got
+        print(dim(f"[cal] {os.path.basename(n)}: {len(got)} events"),
+              file=sys.stderr)
+    return events
 
 
 def _cal_json(path, tz):
@@ -408,9 +502,8 @@ def _expand_rrule(rule, start, dur, rng, exdates):
     return [(t, t + dur) for t in out]
 
 
-def _cal_ics(path, tz, rng):
-    text = open(path, encoding="utf-8", errors="replace").read()
-    out = []
+def _cal_ics_text(text, tz, rng):
+    raw = []
     ev = None
     for line in _ics_unfold(text):
         if line.startswith("BEGIN:VEVENT"):
@@ -419,17 +512,7 @@ def _cal_ics(path, tz, rng):
         if ev is None:
             continue
         if line.startswith("END:VEVENT"):
-            if ev.get("start") and ev.get("status") != "CANCELLED":
-                end = ev.get("end") or ev["start"] + timedelta(minutes=30)
-                dur = (end - ev["start"]).total_seconds()
-                title = ev.get("summary", "(untitled)")
-                if ev.get("rrule") and rng:
-                    for s, e in _expand_rrule(ev["rrule"], ev["start"], dur,
-                                              rng, ev["exdates"]):
-                        out.append((title, s, e, list(ev["attendees"])))
-                else:
-                    out.append((title, ev["start"].timestamp(),
-                                end.timestamp(), list(ev["attendees"])))
+            raw.append(ev)
             ev = None
             continue
         name, params, value = _ics_prop(line)
@@ -439,6 +522,12 @@ def _cal_ics(path, tz, rng):
             ev["status"] = value.upper()
         elif name == "RRULE":
             ev["rrule"] = value
+        elif name == "UID":
+            ev["uid"] = value
+        elif name == "RECURRENCE-ID":
+            dt = _ics_dt(value, params, tz)
+            if dt:
+                ev["recurid"] = dt
         elif name in ("DTSTART", "DTEND"):
             dt = _ics_dt(value, params, tz)
             if dt:
@@ -457,6 +546,26 @@ def _cal_ics(path, tz, rng):
             who = f"{cn} <{value}>" if cn and cn != value else value
             if who and who not in ev["attendees"]:
                 ev["attendees"].append(who)
+
+    # rescheduled/cancelled single occurrences (RECURRENCE-ID) replace the
+    # instance the master rule would otherwise generate at that time
+    suppress = {(e.get("uid"), e["recurid"].timestamp())
+                for e in raw if e.get("recurid")}
+    out = []
+    for ev in raw:
+        if not ev.get("start") or ev.get("status") == "CANCELLED":
+            continue
+        end = ev.get("end") or ev["start"] + timedelta(minutes=30)
+        title = ev.get("summary", "(untitled)")
+        if ev.get("rrule") and not ev.get("recurid") and rng:
+            dur = (end - ev["start"]).total_seconds()
+            for s, e in _expand_rrule(ev["rrule"], ev["start"], dur,
+                                      rng, ev["exdates"]):
+                if (ev.get("uid"), s) not in suppress:
+                    out.append((title, s, e, list(ev["attendees"])))
+        else:
+            out.append((title, ev["start"].timestamp(), end.timestamp(),
+                        list(ev["attendees"])))
     return out
 
 
@@ -686,7 +795,7 @@ def render(hr_path, cal_path, minutes, meetings, scored, skipped,
     axis = "calming".rjust(half - 1) + " 0 " + "stress"
     out.append(dim(f"  {'attendee':<{name_w}}  {'n':>3}  {'naive':>6}  "
                    f"{'ridge':>6}  {'rel':<4}  {axis}"))
-    emax = max((abs(p["ridge"]) for p in persons), default=1) or 1
+    emax = max([abs(p["ridge"]) for p in persons] + [1.0])
     for p in persons:
         L = round(min(1, abs(p["ridge"]) / emax) * (half - 1))
         if p["ridge"] >= 0:
@@ -700,10 +809,34 @@ def render(hr_path, cal_path, minutes, meetings, scored, skipped,
         out.append(f"  {bold(p['attendee'].ljust(name_w))}  {p['n']:>3}  "
                    f"{p['naive']:6.2f}  {ridge_c}  {p['rel']:<4}  {bar}   {label}")
     if hidden:
-        out.append(dim(f"  ( +{hidden} attendees seen in <2 meetings — "
+        s = "s" if hidden != 1 else ""
+        out.append(dim(f"  ( +{hidden} attendee{s} seen in <2 meetings — "
                        f"kept in model, hidden here )"))
     out.append("")
     return "\n".join(out)
+
+
+# ---------------------------------------------------------------------------
+# redaction
+# ---------------------------------------------------------------------------
+
+def redact(meetings, out_dir):
+    """Deterministically pseudonymize people and titles for safe sharing."""
+    people = sorted({a for m in meetings for a in m.attendees})
+    titles = [m.title for m in sorted(meetings, key=lambda m: m.start)]
+    titles = sorted(set(titles), key=titles.index)
+    pmap = {p: f"person_{i + 1:02d}" for i, p in enumerate(people)}
+    tmap = {t: f"meeting_{i + 1:02d}" for i, t in enumerate(titles)}
+    for m in meetings:
+        m.title = tmap[m.title]
+        m.attendees = tuple(pmap[a] for a in m.attendees)
+    path = os.path.join(out_dir, "redaction_map.json")
+    with open(path, "w") as f:
+        json.dump({v: k for d in (pmap, tmap) for k, v in d.items()},
+                  f, indent=2, sort_keys=True)
+    print(dim(f"[redact] mapping -> {path} (keep it private)"),
+          file=sys.stderr)
+    return meetings
 
 
 # ---------------------------------------------------------------------------
@@ -752,8 +885,20 @@ def main(argv=None):
     ap = argparse.ArgumentParser(
         prog="whoops", description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--hr", help="heart-rate file (.csv/.json/.xml/.zip)")
-    ap.add_argument("--cal", help="calendar file (.ics/.json/.csv)")
+    ap.add_argument("--hr", help="heart-rate file (.csv/.json/.xml/.zip — "
+                                 "Apple Health export.zip works as-is)")
+    ap.add_argument("--cal", help="calendar file (.ics/.json/.csv/.zip — "
+                                  "Google Calendar export zip works as-is)")
+    ap.add_argument("--hr-source", default="whoop", metavar="NAME",
+                    help="Apple Health source filter (default: whoop; "
+                         "use 'any' for all sources)")
+    ap.add_argument("--cal-name", default=None, metavar="SUBSTR",
+                    help="with a calendar zip: only use .ics files whose "
+                         "name contains this")
+    ap.add_argument("--redact", action="store_true",
+                    help="pseudonymize attendees and meeting titles "
+                         "(person_01, meeting_01, ...); the mapping is "
+                         "written to redaction_map.json locally")
     ap.add_argument("--tz", default=None,
                     help="IANA timezone for naive timestamps + day grouping "
                          "(default: UTC)")
@@ -800,13 +945,16 @@ def main(argv=None):
         aliases = {k.lower(): v for k, v in json.load(open(args.aliases)).items()}
     me = args.me.lower() if args.me else None
 
-    minutes = load_hr(args.hr, tz)
+    minutes = load_hr(args.hr, tz, source=args.hr_source)
     lo, hi = min(minutes) * 60, max(minutes) * 60 + 60
-    meetings = load_calendar(args.cal, tz, me, aliases, rng=(lo, hi))
+    meetings = load_calendar(args.cal, tz, me, aliases, rng=(lo, hi),
+                             cal_name=args.cal_name)
     meetings = [m for m in meetings if m.end > lo and m.start < hi]
     if not meetings:
         raise SystemExit("no meetings overlap the heart-rate data — "
                          "check --tz and date ranges")
+    if args.redact:
+        meetings = redact(meetings, args.out_dir)
 
     scored, skipped = score_meetings(minutes, meetings, args.baseline,
                                      args.min_coverage)
@@ -826,4 +974,7 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except BrokenPipeError:
+        sys.exit(0)

@@ -12,6 +12,29 @@ attends everything.
 
 No dependencies. Python 3.9+, standard library only.
 
+## Nothing leaves your machine
+
+This is built so you never have to hand your health or calendar data to
+anyone — including an LLM:
+
+* `whoops.py` makes **zero network calls**. It reads local files, prints a
+  report, writes two CSVs. That's all. (`grep` it: no `urllib`, no
+  `requests`, no sockets.)
+* It consumes the raw exports **directly** — the Apple Health `export.zip`
+  and the Google Calendar export `.zip` work as-is, no preprocessing, no
+  third-party converters.
+* The only script that touches the network is `whoop_fetch.py`, which talks
+  exclusively to WHOOP's own API with your credentials, from your machine.
+* The analysis is **deterministic**: same input files, same numbers, every
+  run. There's no sampling and no LLM anywhere in the pipeline — scoring is
+  arithmetic against a local baseline, and the leaderboard is a closed-form
+  ridge regression (fixed λ=1 by default; `--lam auto` is a deterministic
+  grid search).
+* `--redact` pseudonymizes every attendee and meeting title
+  (`person_01`, `meeting_01`, ...) so the printed report and the output
+  CSVs are safe to share or post; the decode mapping is written only to a
+  local `redaction_map.json`.
+
 ## Quickstart (no data needed)
 
 ```
@@ -60,9 +83,11 @@ is the whole point.
 
 ## Run it on your own week
 
+Straight from the raw exports, no preprocessing:
+
 ```
-python3 whoops.py --hr hr.csv --cal calendar.ics \
-    --tz America/New_York --me you@yourco.com --aliases aliases.json
+python3 whoops.py --hr export.zip --cal calendar_export.zip \
+    --tz America/New_York --me you@yourco.com --redact
 ```
 
 ### 1. Heart rate (`--hr`), pick whichever works for you
@@ -80,18 +105,24 @@ python3 whoops.py --hr hr.csv --cal calendar.ics \
 * **Apple Health export** — if WHOOP syncs to Apple Health: iPhone Health
   app → profile picture → *Export All Health Data*, then pass the zip
   straight in: `--hr export.zip` (heart-rate records are filtered to the
-  WHOOP source automatically).
+  WHOOP source; `--hr-source any` uses everything, e.g. an Apple Watch).
 
 * **Any CSV** with a time column and a bpm column
   (`timestamp,bpm` / `time,heart_rate` / epoch ms — all auto-detected).
   Samples are binned to per-minute means on load.
 
+* **WHOOP's official summary export** zip is detected and explained — it
+  only contains daily summaries, not the per-minute stream, so use one of
+  the routes above.
+
 ### 2. Calendar (`--cal`)
 
-* **Google Calendar**: Settings → *Import & export* → Export, unzip, pass
-  the `.ics`. Recurring meetings (daily/weekly rules, exceptions) are
-  expanded; all-day events, cancellations, declined invites and meeting
-  rooms are dropped.
+* **Google Calendar**: Settings → *Import & export* → Export — pass the
+  downloaded `.zip` directly (or a single `.ics`). Recurring meetings are
+  expanded with their exceptions: rescheduled and cancelled occurrences
+  (RECURRENCE-ID) are resolved, and all-day events, cancellations, declined
+  invites and meeting rooms are dropped. With several calendars in the zip,
+  `--cal-name work` picks one; duplicates across calendars are deduped.
 * **Outlook**: export `.ics` or CSV.
 * **Anything else**: a JSON list of
   `{"title", "start", "end", "attendees": ["a@x.com", ...]}`.
@@ -103,12 +134,22 @@ python3 whoops.py --hr hr.csv --cal calendar.ics \
 | `--tz` | timezone for naive timestamps + the per-day wear report |
 | `--me` | substring of your email/name — you're in every meeting, so you're excluded from the model |
 | `--aliases aliases.json` | mask coworkers: `{"jane@corp.com": "manager", "bob": "pm_growth"}` (substring match, applied before anything is printed or written) |
+| `--redact` | pseudonymize people and titles in everything printed/written; decode map stays in a local `redaction_map.json` |
+| `--hr-source whoop` | Apple Health source filter (`any` = all sources) |
+| `--cal-name SUBSTR` | pick one calendar out of an export zip |
 | `--baseline 90` | minutes of baseline on each side of a meeting |
 | `--lam 1.0` | ridge penalty; `--lam auto` picks it by leave-one-out CV |
 | `--min-coverage 0.5` | drop meetings where the strap was off |
 | `--no-color` / `--color` | force plain / force ANSI |
 
 Outputs `meeting_scores.csv` and `person_scores.csv` wherever you run it.
+
+Want the shareable screenshot-style image without screenshotting?
+`pip install pillow`, then:
+
+```
+python3 whoops.py --hr ... --cal ... --redact --color | python3 render_png.py -o whoops.png
+```
 
 ## How the scoring works
 

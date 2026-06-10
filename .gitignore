@@ -6,8 +6,12 @@ export.xml
 aliases.json
 meeting_scores.csv
 person_scores.csv
+redaction_map.json
+whoops.png
 
-# generated demo data (recreate with: python3 whoops.py --demo)
-demo/
+# generated demo data at repo root (recreate with: python3 whoops.py --demo)
+/demo/
 
 __pycache__/
+node_modules/
+web/dist/
