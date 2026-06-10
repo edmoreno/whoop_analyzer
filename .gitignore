@@ -1,0 +1,13 @@
+# personal data — never commit real exports
+hr.csv
+*.ics
+export.zip
+export.xml
+aliases.json
+meeting_scores.csv
+person_scores.csv
+
+# generated demo data (recreate with: python3 whoops.py --demo)
+demo/
+
+__pycache__/
