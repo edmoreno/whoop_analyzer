@@ -9,6 +9,7 @@ import {
   FileCard, DayStrip, MeetingTable, PersonBoard, Spinner,
 } from './components.jsx';
 import * as fitbit from './fitbit.js';
+import { cacheGet, cacheSet, cacheClear, cacheCount } from './cache.js';
 
 // parse heart-rate files in a worker so huge zips don't freeze the page
 let hrWorker = null;
@@ -40,6 +41,7 @@ function loadHeartRateBg(file, tz, source, onProgress) {
 const DEFAULTS = {
   tz: browserZone(), me: '', lam: '1.0', autoLam: false, controls: false,
   baseline: 90, minCoverage: 0.5, redact: false, hrSource: 'whoop',
+  remember: false,
 };
 
 export default function App() {
@@ -52,7 +54,9 @@ export default function App() {
   const [error, setError] = useState(null);
   const [results, setResults] = useState(null);
   const [selected, setSelected] = useState(null); // highlighted person
+  const [cached, setCached] = useState(0);
   const hrCache = useRef({ key: null });
+  useEffect(() => { cacheCount().then(setCached); }, []);
 
   const set = (k, v) => setOpts((o) => ({ ...o, [k]: v }));
 
@@ -66,9 +70,16 @@ export default function App() {
       setProgress(0);
       try {
         const hrKey = `${hrFile.name}|${hrFile.size}|${hrFile.lastModified}|${opts.tz}|${opts.hrSource}`;
-        let hr = hrCache.current.key === hrKey ? hrCache.current.value
-          : await loadHeartRateBg(hrFile, opts.tz, opts.hrSource,
-              (p) => !cancelled && setProgress(p));
+        let hr = hrCache.current.key === hrKey ? hrCache.current.value : null;
+        if (!hr && opts.remember) hr = await cacheGet(hrKey);
+        if (!hr) {
+          hr = await loadHeartRateBg(hrFile, opts.tz, opts.hrSource,
+            (p) => !cancelled && setProgress(p));
+          if (opts.remember && hrFile.size > 1e6) {
+            await cacheSet(hrKey, hr);
+            cacheCount().then(setCached);
+          }
+        }
         if (cancelled) return;
         hrCache.current = { key: hrKey, value: hr };
 
@@ -244,6 +255,18 @@ export default function App() {
                 <option value="any">any HR source</option>
               </select>
             </label>
+          </div>
+          <div className="opt-row">
+            <label className="check" title="keep parsed heart-rate data in this browser's IndexedDB so big zips parse once; nothing leaves the device">
+              <input type="checkbox" checked={opts.remember}
+                onChange={(e) => set('remember', e.target.checked)} /> remember parsed data on this device
+            </label>
+            {cached > 0 && (
+              <button className="clear-btn" style={{ marginTop: 0 }}
+                onClick={() => cacheClear().then(() => setCached(0))}>
+                ✕ clear stored data
+              </button>
+            )}
           </div>
         </div>
       </section>
