@@ -77,6 +77,36 @@ header { text-align: center; margin-bottom: 26px; }
 .options .check { display: flex; align-items: center; gap: 6px; padding-bottom: 9px; }
 .options .check input { width: auto; display: inline; margin: 0; }
 
+/* fitbit panel */
+.fitbit { margin-top: 12px; }
+.fitbit-toggle {
+  background: none; border: none; color: var(--dim); font: 13px var(--mono);
+  cursor: pointer; padding: 4px 2px;
+}
+.fitbit-toggle:hover { color: var(--text); }
+.fitbit-ok { color: var(--green); }
+.fitbit-body {
+  margin-top: 8px; padding: 12px 16px; background: var(--panel);
+  border: 1px solid var(--line); border-radius: 10px;
+}
+.fitbit-note { margin: 0 0 10px; font-size: 12.5px; color: var(--dim); }
+.fitbit-note code { color: var(--slate); }
+.fitbit-row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+.fitbit-row input {
+  padding: 6px 8px; background: var(--panel-2); color: var(--text);
+  border: 1px solid var(--line); border-radius: 7px; font: 13px var(--mono);
+}
+.fitbit-row input[type="number"] { width: 58px; margin: 0 6px; }
+.fitbit-row label { color: var(--dim); font-size: 13px; }
+.fitbit-row button {
+  padding: 7px 14px; font: 13px var(--mono); color: var(--text);
+  background: var(--panel-2); border: 1px solid var(--line);
+  border-radius: 7px; cursor: pointer;
+}
+.fitbit-row button:hover:not(:disabled) { border-color: var(--slate); }
+.fitbit-row button:disabled { opacity: .4; cursor: default; }
+.fitbit-row .ghost { color: var(--dim); }
+
 /* hero / spinner / error */
 .hero {
   margin: 36px auto 0; max-width: 640px; text-align: center; color: var(--dim);

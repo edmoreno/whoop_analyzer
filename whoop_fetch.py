@@ -74,6 +74,50 @@ def fetch_day(token, user_id, day, step):
     return data.get("values", [])
 
 
+def _dig(d, *paths):
+    """First non-None value among dotted paths into nested dicts."""
+    for path in paths:
+        cur = d
+        for key in path.split("."):
+            cur = cur.get(key) if isinstance(cur, dict) else None
+            if cur is None:
+                break
+        if cur is not None:
+            return cur
+    return None
+
+
+def fetch_summaries(token, user_id, start, end):
+    """Best-effort daily recovery + workouts from the unofficial cycles API.
+    The schema is undocumented and shifts — extraction is defensive."""
+    qs = urllib.parse.urlencode({
+        "start": start.strftime("%Y-%m-%dT00:00:00.000Z"),
+        "end": end.strftime("%Y-%m-%dT00:00:00.000Z")})
+    data = _get_json(f"{API}/users/{user_id}/cycles?{qs}", token)
+    cycles = data if isinstance(data, list) else data.get("cycles", [])
+    daily, workouts = {}, []
+    for c in cycles:
+        if not isinstance(c, dict):
+            continue
+        days = c.get("days") or []
+        day = days[0] if days else _dig(c, "during.lower")
+        rec = c.get("recovery") or {}
+        if day and isinstance(rec, dict) and rec:
+            hrv = _dig(rec, "heartRateVariabilityRmssd", "hrv")
+            daily[str(day)[:10]] = {
+                "recovery_pct": _dig(rec, "score", "recoveryScore"),
+                "rhr": _dig(rec, "restingHeartRate", "rhr"),
+                "hrv_ms": round(hrv * 1000, 1) if isinstance(hrv, float) and hrv < 1 else hrv,
+            }
+        for w in (_dig(c, "strain.workouts") or []):
+            s = _dig(w, "during.lower", "start")
+            e = _dig(w, "during.upper", "end")
+            if s and e:
+                workouts.append((s, e, str(_dig(w, "sportName", "sportId",
+                                                "name") or "workout").lower()))
+    return daily, workouts
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.strip().splitlines()[0])
     ap.add_argument("--email", required=True)
@@ -82,6 +126,10 @@ def main():
     ap.add_argument("--step", type=int, default=60,
                     help="seconds between samples (default 60)")
     ap.add_argument("--out", default="hr.csv")
+    ap.add_argument("--with-summaries", action="store_true",
+                    help="also pull daily recovery + workouts into "
+                         "daily.csv / workouts.csv (best effort — "
+                         "unofficial schema)")
     args = ap.parse_args()
 
     password = getpass.getpass("WHOOP password: ")
@@ -107,6 +155,29 @@ def main():
         w.writerow(["timestamp", "bpm"])
         w.writerows(rows)
     print(f"wrote {len(rows):,} samples to {args.out}", file=sys.stderr)
+
+    if args.with_summaries:
+        try:
+            daily, workouts = fetch_summaries(
+                token, user_id,
+                datetime.strptime(args.start, "%Y-%m-%d"),
+                datetime.strptime(args.end, "%Y-%m-%d"))
+        except Exception as e:  # unofficial schema — fail soft
+            print(f"summaries failed ({e}) — try whoop_oauth_fetch.py "
+                  f"or the app's summary export zip", file=sys.stderr)
+        else:
+            with open("daily.csv", "w", newline="") as f:
+                w = csv.writer(f)
+                w.writerow(["date", "recovery_pct", "rhr", "hrv_ms"])
+                for day in sorted(daily):
+                    d = daily[day]
+                    w.writerow([day, d["recovery_pct"], d["rhr"], d["hrv_ms"]])
+            with open("workouts.csv", "w", newline="") as f:
+                w = csv.writer(f)
+                w.writerow(["start", "end", "type"])
+                w.writerows(sorted(workouts))
+            print(f"wrote {len(daily)} days to daily.csv, "
+                  f"{len(workouts)} workouts to workouts.csv", file=sys.stderr)
     print(f"next:  python3 whoops.py --hr {args.out} --cal your_calendar.ics "
           f"--tz America/New_York --me you@example.com", file=sys.stderr)
 

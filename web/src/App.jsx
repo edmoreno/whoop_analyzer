@@ -8,6 +8,34 @@ import { browserZone, zoneList, dayKey, dateIso, fmtLocal } from './tz.js';
 import {
   FileCard, DayStrip, MeetingTable, PersonBoard, Spinner,
 } from './components.jsx';
+import * as fitbit from './fitbit.js';
+
+// parse heart-rate files in a worker so huge zips don't freeze the page
+let hrWorker = null;
+let hrSeq = 0;
+const hrPending = new Map();
+function loadHeartRateBg(file, tz, source, onProgress) {
+  if (typeof Worker === 'undefined') return loadHeartRate(file, tz, source, onProgress);
+  if (!hrWorker) {
+    hrWorker = new Worker(new URL('./worker.js', import.meta.url), { type: 'module' });
+    hrWorker.onmessage = (e) => {
+      const { id, progress, result, error } = e.data;
+      const p = hrPending.get(id);
+      if (!p) return;
+      if (progress !== undefined) p.onProgress?.(progress);
+      else {
+        hrPending.delete(id);
+        if (error) p.reject(new Error(error));
+        else p.resolve(result);
+      }
+    };
+  }
+  return new Promise((resolve, reject) => {
+    const id = ++hrSeq;
+    hrPending.set(id, { resolve, reject, onProgress });
+    hrWorker.postMessage({ id, file, tz, source });
+  });
+}
 
 const DEFAULTS = {
   tz: browserZone(), me: '', lam: '1.0', autoLam: false, controls: false,
@@ -39,7 +67,7 @@ export default function App() {
       try {
         const hrKey = `${hrFile.name}|${hrFile.size}|${hrFile.lastModified}|${opts.tz}|${opts.hrSource}`;
         let hr = hrCache.current.key === hrKey ? hrCache.current.value
-          : await loadHeartRate(hrFile, opts.tz, opts.hrSource,
+          : await loadHeartRateBg(hrFile, opts.tz, opts.hrSource,
               (p) => !cancelled && setProgress(p));
         if (cancelled) return;
         hrCache.current = { key: hrKey, value: hr };
@@ -102,6 +130,29 @@ export default function App() {
     })();
     return () => { cancelled = true; };
   }, [hrFile, calFile, ctxFiles, opts]);
+
+  // complete the Fitbit OAuth redirect leg if we just came back from consent
+  const [fitbitOn, setFitbitOn] = useState(Boolean(fitbit.getToken()));
+  useEffect(() => {
+    fitbit.handleRedirect()
+      .then((did) => did && setFitbitOn(true))
+      .catch((e) => setError(`Fitbit connect failed: ${e.message}`));
+  }, []);
+
+  const fetchFitbit = async (days) => {
+    setError(null);
+    setBusy('fetching from Fitbit…');
+    setProgress(0);
+    try {
+      const { hrFile: hf, stepsFile } = await fitbit.fetchRange(
+        days, (p) => setProgress(p));
+      setCtxFiles((cur) => [...cur.filter((f) => f.name !== 'fitbit_steps.csv'), stepsFile]);
+      setHrFile(hf);
+    } catch (e) {
+      setBusy(null);
+      setError(e.message);
+    }
+  };
 
   const loadDemo = async () => {
     setError(null);
@@ -197,6 +248,9 @@ export default function App() {
         </div>
       </section>
 
+      <FitbitPanel connected={fitbitOn} setConnected={setFitbitOn}
+        onFetch={fetchFitbit} />
+
       {!hrFile && !calFile && !busy && (
         <div className="hero">
           <p>
@@ -227,6 +281,54 @@ export default function App() {
         · <a href="https://github.com/edmoreno/whoop_analyzer">source</a>
       </footer>
     </div>
+  );
+}
+
+function FitbitPanel({ connected, setConnected, onFetch }) {
+  const [open, setOpen] = useState(false);
+  const [clientId, setClientId] = useState(fitbit.getClientId());
+  const [days, setDays] = useState(7);
+  return (
+    <section className="fitbit">
+      <button className="fitbit-toggle" onClick={() => setOpen(!open)}>
+        {open ? '▾' : '▸'} fetch from Fitbit instead (optional)
+        {connected && <span className="fitbit-ok"> · connected</span>}
+      </button>
+      {open && (
+        <div className="fitbit-body">
+          <p className="fitbit-note">
+            The only network feature in this app, and it talks exclusively to
+            fitbit.com to pull <i>your</i> 1-min heart rate + steps into the
+            page; the token stays in this browser. Setup: dev.fitbit.com →
+            register an app, type <b>Personal</b>, redirect URL =
+            <code> {window.location.origin + window.location.pathname}</code>
+          </p>
+          {!connected ? (
+            <div className="fitbit-row">
+              <input placeholder="Fitbit client id" value={clientId}
+                onChange={(e) => setClientId(e.target.value)} />
+              <button disabled={!clientId.trim()}
+                onClick={() => fitbit.beginAuth(clientId.trim())}>
+                connect →
+              </button>
+            </div>
+          ) : (
+            <div className="fitbit-row">
+              <label>last
+                <input type="number" min="2" max="30" value={days}
+                  onChange={(e) => setDays(Number(e.target.value) || 7)} />
+                days
+              </label>
+              <button onClick={() => onFetch(days)}>⬇ fetch HR + steps</button>
+              <button className="ghost"
+                onClick={() => { fitbit.disconnect(); setConnected(false); }}>
+                disconnect
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+    </section>
   );
 }
 

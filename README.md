@@ -166,12 +166,68 @@ npm run dev        # or: npm run build && npx vite preview
 
 Privacy properties are identical to the CLI: the app is static files, your
 exports are parsed **in the browser** (zips included — Apple Health exports
-are stream-scanned, so multi-GB files work), and nothing is ever uploaded.
-Build it once and it runs from `file://` or fully offline.
+are stream-scanned in a Web Worker, so multi-GB files work without freezing
+the page), and nothing is ever uploaded. Build it once and it runs from
+`file://` or fully offline. The one optional network feature — the Fitbit
+panel — talks exclusively to fitbit.com to pull your own data *into* the
+page.
 
-The browser engine is a line-for-line port of `whoops.py`;
-`npm test` checks it reproduces the Python tool's numbers exactly on the
-demo dataset.
+The browser engine is a line-for-line port of `whoops.py`; `npm test`
+checks it reproduces the Python tool's numbers exactly across three flag
+variants (plain / motion-filtered / controls), and CI runs the whole chain
+on every push.
+
+## Context data: the motion filter, recovery, dread & error bars
+
+Add optional context and the analysis gets meaningfully more honest:
+
+```
+python3 whoops.py --hr export.zip --cal calendar_export.zip \
+    --context whoop_summary.zip --tz America/New_York --me you@co.com
+```
+
+* **Motion filter** — walking/workout minutes (steps > 30/min or inside a
+  workout) are excluded from meeting scores *and* baselines, each meeting
+  shows `act%`, and mostly-walking meetings are badged `~` and kept out of
+  the leaderboard model. No more "the walking 1:1 looks like a heart attack".
+  Steps and workouts come from the Apple Health zip automatically, from
+  `--steps steps.csv` / `--workouts workouts.csv`, or from the WHOOP summary
+  export.
+* **`--context whoop_summary.zip`** — the official WHOOP app export (Profile
+  → Data Export), which has no heart rate but *does* have daily recovery /
+  RHR / HRV and workout times: recovery badges per day + workout exclusion.
+* **dread** — HR elevation in the 15 min *before* a meeting starts; the
+  report calls out the most-dreaded meeting. **linger** — minutes until your
+  HR settles after it ends.
+* **Jackknife 95% intervals** on every leaderboard coefficient (`±ci`), a
+  reliability tier derived from them, and a warning when two people share
+  ≥80% of meetings (their effects aren't separable).
+* **`--controls`** — opt-in covariates (duration, time of day, size,
+  back-to-back) for a "holding context constant" leaderboard. Use with
+  multiple weeks of data; it warns when over-parameterized.
+
+Full definitions and caveats: [docs/METHODS.md](docs/METHODS.md).
+
+## Fitbit support
+
+* **No-auth route**: [Google Takeout](https://takeout.google.com) → Fitbit →
+  export, then `python3 fitbit_to_csv.py takeout.zip` → `hr.csv` +
+  `steps.csv` (~5-second intraday HR).
+* **API route** (1-min intraday HR + steps, official Web API): register a
+  free **Personal**-type app at dev.fitbit.com, then either
+  `python3 fitbit_fetch.py --client-id ... --start ... --end ...` (OAuth
+  PKCE with a localhost redirect, stdlib only), or use the *"fetch from
+  Fitbit"* panel in the web app — browser-direct PKCE, token stays in your
+  browser, requests go only to fitbit.com.
+
+## WHOOP recovery/workout context via API
+
+* `python3 whoop_fetch.py ... --with-summaries` — best-effort daily recovery
+  + workouts from the unofficial API in the same login.
+* `python3 whoop_oauth_fetch.py --client-id ... --client-secret ...` — the
+  same context from the **official** WHOOP developer API (durable, but still
+  no continuous HR there), written to `daily.csv` + `workouts.csv` for
+  `--context` / `--workouts`.
 
 ## How the scoring works
 
